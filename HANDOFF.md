@@ -25,7 +25,9 @@ acsdk/
   ui/editor.py Main window: docks Scene / Materials / Textures / Properties /
                Issues, File actions, import dialog, dark theme
   ui/panels.py NodePanel, MaterialPanel, TexturePanel
-  (planned, Codex) validate.py, __main__.py (CLI)
+  validate.py  Model checks (Codex)
+  __main__.py  CLI: convert / info / validate (Codex)
+tests/       pytest suite, 33 tests; set ASSIMP_FBX_DIR for FBX reference tests
 ac_sdk_editor.py   launcher (also: python -m acsdk.ui [file])
 tests/         (planned) pytest suite
 ```
@@ -35,12 +37,12 @@ tests/         (planned) pytest suite
 | Part | State |
 |---|---|
 | `kn5.py` | Done. Reads/writes versions 5 and 6, meshes, skinned meshes, all flags. Round trip is byte-identical on test files. |
-| `fbx.py` | Works on 22/23 assimp sample files (one is a corrupted test file, gives a clean error). Hierarchy, Lcl/pre/post rotation, pivots, geometric transforms, rotation order, axis + unit conversion, normals/UV mapping modes, multi-material, embedded textures (binary and base64 chunks). Visual check: spider.fbx renders correctly in the editor; still **not verified numerically against a reference** — see CODEX_TASK.md. |
+| `fbx.py` | Works on 22/23 assimp sample files (one is a corrupted test file, gives a clean error). Hierarchy, Lcl/pre/post rotation, pivots, geometric transforms, rotation order, axis + unit conversion, normals/UV mapping modes, multi-material, embedded textures (binary and base64 chunks). Verified: world bounds match ufbx on all 23 readable assimp samples (tests/test_fbx.py). |
 | `convert.py` | Done (first version). One KN5 NODE per FBX model (with its local matrix), mesh children named `NAME` or `NAME_SUB<i>` per material (ksEditor convention), split above 65535 vertices, tangents computed, bounding spheres. Writes KN5 version 5. |
 | `shaders.py` | Done. Default values are reasonable starting points, not taken from the game. |
 | `project.py` | Done. Round trip tested (extract -> apply reproduces identical KN5). |
-| Validation | Not started (CODEX_TASK.md). |
-| CLI | Not started (CODEX_TASK.md). |
+| Validation | Done (`acsdk/validate.py`, profiles generic/car/track), used by the editor's Issues panel. |
+| CLI | Done: `python -m acsdk convert|info|validate`. |
 | Editor UI | First version done and tested headless (open KN5, import FBX with axis/unit options, edit node flags/LOD/material, edit material shader/blend/alpha/depth/properties/texture slots, add/replace/export/remove textures, issues panel, save settings, re-import keeping settings, export KN5, save KN5 in place with .bak). |
 
 ## Conventions (important)
@@ -79,7 +81,6 @@ moppius/blender-assetto-corsa-tools (Python writer).
 
 ## Known issues / TODO
 
-- Verify FBX transforms (pivots, pre/post rotation, mirroring) — CODEX_TASK.
 - ksEditor's own persistence `.ini` is not read (format not documented here).
 - Skinned FBX meshes are imported as static meshes (no bones yet).
 - Texture conversion PNG/TGA -> DDS (with mipmaps) on export: not done.
@@ -96,3 +97,5 @@ moppius/blender-assetto-corsa-tools (Python writer).
 - 2026-12-13 (Codex): Added validation, CLI and tests. World bounds matched
   ufbx on all 23 readable Assimp samples (no importer changes needed).
   Set ASSIMP_FBX_DIR to assimp/test/models/FBX for the four reference tests.
+- 2026-12-13 (Claude): merged Codex's patch into main; changed the duplicate
+  name rule so a NODE and its mesh may share a name. CODEX_TASK.md is done.
