@@ -4,6 +4,8 @@ A modern, open-source editor for Assetto Corsa models: import FBX, set up materi
 
 **Status: early development.** See [HANDOFF.md](HANDOFF.md) for the current state.
 
+![Preview](docs/preview.png)
+
 ![Material editor](docs/editor-material.png)
 
 ![FBX import](docs/editor-fbx.png)
@@ -28,6 +30,7 @@ python ac_sdk_editor.py car.fbx    # open a file directly
 - **Save** (Ctrl+S) stores your settings next to the FBX (`model.fbx.acsdk.json`). **Re-import** (Ctrl+R) reloads an updated FBX and keeps them.
 - **Export KN5** (Ctrl+E) writes the model for the game. The Issues panel lists problems first.
 - **Open KN5** (Ctrl+O) edits an existing model; Save writes it in place and keeps the original as `.bak`.
+- The viewport previews AC materials: specular, normal maps, txMaps, reflections with fresnel, emission, transparency and shadows. Missing textures show a black/magenta checker.
 - Viewport: drag to rotate, right/middle drag to pan, wheel to zoom, double-click to focus, F to frame.
 
 ## Using the library

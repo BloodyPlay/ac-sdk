@@ -215,6 +215,10 @@ class SceneMaterial:
   diffuse_color: tuple = (0.8, 0.8, 0.8)
   opacity: float = 1.0
   textures: dict = field(default_factory=dict)   # role -> SceneTexture
+  specular: float = 0.5        # specular strength 0..1
+  shininess: float = 20.0      # Phong exponent (Blender: from roughness)
+  metallic: float = 0.0        # FBX ReflectionFactor (Blender: metallic)
+  emissive: tuple = (0.0, 0.0, 0.0)   # colour * strength
 
 
 @dataclass
@@ -613,7 +617,26 @@ def load(path, force_up=None, scale_override=None) -> Scene:
     tf = props.get('TransparencyFactor')
     opacity = float(op) if isinstance(op, (int, float)) else (
       1.0 - float(tf) if isinstance(tf, (int, float)) else 1.0)
+    def num(key, default):
+      v = props.get(key)
+      return float(v) if isinstance(v, (int, float)) else default
+
+    def rgb(key, default):
+      v = props.get(key)
+      try:
+        return tuple(float(x) for x in v[:3])
+      except (TypeError, ValueError):
+        return default
+    dfac = num('DiffuseFactor', 1.0)
+    col = tuple(max(0.0, min(1.0, c * dfac)) for c in col)
     m = SceneMaterial(name or f'material_{len(materials)}', col, opacity)
+    spec_col = rgb('SpecularColor', (1.0, 1.0, 1.0))
+    m.specular = max(0.0, min(1.0, num('SpecularFactor', 0.5) *
+                              sum(spec_col) / 3))
+    m.shininess = max(0.0, num('ShininessExponent', num('Shininess', 20.0)))
+    m.metallic = max(0.0, min(1.0, num('ReflectionFactor', 0.0)))
+    efac = num('EmissiveFactor', 0.0)
+    m.emissive = tuple(c * efac for c in rgb('EmissiveColor', (0, 0, 0)))
     for cid in children_of.get(mid, []):
       cn = by_id.get(cid)
       if cn is None or cn.name != 'Texture':

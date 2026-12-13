@@ -91,6 +91,121 @@ def _texture_bytes(t):
   return None
 
 
+_GLASS = ('glass', 'window', 'windscreen', 'windshield', 'lens', 'visor')
+_CHROME = ('chrome', 'mirror', 'polished')
+_METAL = ('metal', 'steel', 'alu', 'rim', 'exhaust')
+_PAINT = ('paint', 'body', 'carpaint', 'car_paint', 'livery')
+
+
+def _has(name, words):
+  n = name.lower()
+  return any(w in n for w in words)
+
+
+def _safe_name(name):
+  out = ''.join(c if c.isalnum() or c in '-_' else '_' for c in name)
+  return out.strip('_') or 'material'
+
+
+def _color_texture(model, mat_name, color, alpha):
+  """Adds a tiny DDS texture filled with a colour and returns its name.
+
+  AC renders a material without a diffuse texture as white, so solid
+  colours from the FBX are baked into 4x4 textures."""
+  import io
+  from PIL import Image
+  rgba = tuple(int(round(max(0.0, min(1.0, c)) * 255)) for c in color) + \
+    (int(round(max(0.0, min(1.0, alpha)) * 255)),)
+  name = f'{_safe_name(mat_name)}_color.dds'
+  existing = model.texture(name)
+  buf = io.BytesIO()
+  Image.new('RGBA', (4, 4), rgba).save(
+    buf, 'DDS', pixel_format='DXT5' if rgba[3] < 255 else 'DXT1')
+  if existing:
+    existing.data = buf.getvalue()
+  else:
+    model.textures.append(kn5.Texture(name, buf.getvalue()))
+  return name
+
+
+def material_from_scene(sm, model):
+  """Builds a KN5 material from an FBX material, choosing a shader and
+  property values from its colour, gloss, metalness, opacity, emission
+  and name. Returns (material, note or None)."""
+  name = sm.name
+  has_normal = 'normal' in sm.textures
+  glass = sm.opacity < 0.99 or _has(name, _GLASS)
+  chrome = _has(name, _CHROME)
+  metal = sm.metallic >= 0.5 or chrome or (_has(name, _METAL) and
+                                           not _has(name, ('plastic',)))
+  paint = _has(name, _PAINT) and not glass
+  gloss = max(0.0, min(1.0, sm.shininess / 100.0))
+  emissive = max(sm.emissive) > 0.01
+
+  if glass:
+    shader, reason = 'ksPerPixelSimpleRefl', 'glass'
+  elif paint:
+    shader, reason = 'ksPerPixelMultiMap', 'car paint'
+  elif metal:
+    shader = 'ksPerPixelMultiMap' if has_normal else 'ksPerPixelReflection'
+    reason = 'chrome' if chrome else 'metal'
+  elif gloss > 0.5:
+    # Glossy non-metal (carbon, lacquered plastic): weak reflections
+    shader, reason = 'ksPerPixelMultiMap', 'glossy'
+  else:
+    shader = 'ksPerPixelNM' if has_normal else 'ksPerPixel'
+    reason = None
+  m = kn5.Material(name)
+  shaders.apply_preset(m, shader)
+
+  for role, st in sm.textures.items():
+    sampler = shaders.ROLE_TO_SAMPLER.get(role)
+    if sampler and sampler in shaders.PRESETS[shader]['samplers']:
+      m.set_texture(sampler, st.name)
+  alpha = sm.opacity
+  if glass and alpha >= 0.99:
+    alpha = 0.3
+  if not m.texture('txDiffuse'):
+    m.set_texture('txDiffuse', _color_texture(model, name, sm.diffuse_color,
+                                               alpha))
+
+  spec = 0.05 + 0.6 * gloss * max(sm.specular, 0.3)
+  m.set_prop('ksAmbient', 0.4)
+  m.set_prop('ksDiffuse', 0.4 if not metal else 0.25)
+  m.set_prop('ksSpecular', round(spec, 3))
+  m.set_prop('ksSpecularEXP', round(max(4.0, min(250.0, 4 + gloss * 120)), 1))
+  if emissive:
+    p = m.set_prop('ksEmissive', 1.0)
+    p.c = tuple(round(c, 4) for c in sm.emissive)
+  if glass:
+    m.blend = kn5.BLEND_ALPHA
+    m.set_prop('fresnelC', 0.1)
+    m.set_prop('fresnelEXP', 3.0)
+    m.set_prop('fresnelMaxLevel', 0.8)
+    m.set_prop('ksSpecular', 0.6)
+    m.set_prop('ksSpecularEXP', 150.0)
+  elif paint:
+    m.set_prop('isAdditive', 1.0)
+    m.set_prop('fresnelC', 0.05)
+    m.set_prop('fresnelEXP', 4.0)
+    m.set_prop('fresnelMaxLevel', round(0.2 + 0.3 * gloss, 2))
+    m.set_prop('ksSpecular', 0.4)
+    m.set_prop('ksSpecularEXP', 80.0)
+  elif reason == 'glossy':
+    m.set_prop('fresnelC', 0.04)
+    m.set_prop('fresnelEXP', 5.0)
+    m.set_prop('fresnelMaxLevel', 0.35)
+  elif metal:
+    level = 1.0 if chrome else round(0.3 + 0.5 * max(gloss, sm.metallic), 2)
+    m.set_prop('fresnelC', 0.9 if chrome else round(0.2 + 0.4 * gloss, 2))
+    m.set_prop('fresnelEXP', 2.0)
+    m.set_prop('fresnelMaxLevel', level)
+  note = None
+  if reason:
+    note = f'Material {name!r}: set up as {reason} ({shader}).'
+  return m, note
+
+
 def scene_to_kn5(scene: Scene, root_name=None) -> tuple[kn5.KN5, list]:
   """Returns (model, notes). Notes are human-readable remarks."""
   notes = []
@@ -117,19 +232,12 @@ def scene_to_kn5(scene: Scene, root_name=None) -> tuple[kn5.KN5, list]:
     if sm is None:
       m = kn5.Material('DEFAULT')
       shaders.apply_preset(m, 'ksPerPixel')
+      m.set_texture('txDiffuse', _color_texture(model, 'DEFAULT',
+                                                (0.7, 0.7, 0.7), 1.0))
     else:
-      m = kn5.Material(sm.name)
-      shader = 'ksPerPixelNM' if 'normal' in sm.textures else 'ksPerPixel'
-      if sm.opacity < 0.999:
-        shader = 'ksPerPixelAlpha'
-      shaders.apply_preset(m, shader)
-      for role, st in sm.textures.items():
-        sampler = shaders.ROLE_TO_SAMPLER.get(role)
-        if sampler and sampler in shaders.PRESETS[shader]['samplers']:
-          m.set_texture(sampler, st.name)
-      if not m.texture('txDiffuse'):
-        # AC needs some diffuse texture; a missing one renders white.
-        notes.append(f'Material {sm.name!r} has no diffuse texture.')
+      m, note = material_from_scene(sm, model)
+      if note:
+        notes.append(note)
     model.materials.append(m)
     mat_index[key] = len(model.materials) - 1
     return mat_index[key]

@@ -1,7 +1,17 @@
-"""OpenGL viewport for KN5 models held in memory.
+"""OpenGL viewport for KN5 models held in memory, with Assetto Corsa-style
+shading.
 
-Adapted from kn5_viewer.py in BloodyPlay/acmm-gui. Adds: building from a
-`kn5.KN5` object, highlighting of selected meshes and texture caching.
+Shading follows the AC material parameters:
+  colour = albedo * (ambient * ksAmbient + sun * ksDiffuse * N.L * shadow)
+         + sun * ksSpecular * maps.r * (N.H)^(ksSpecularEXP * maps.g)
+  reflections from the sky with a fresnel term
+         f = clamp(fresnelC + (1 - fresnelC) * (1 - N.V)^fresnelEXP,
+                   0, fresnelMaxLevel) * maps.b,
+  added (isAdditive = 1, car paint) or blended, + albedo * ksEmissive.
+txNormal (tangent space) and txMaps (R specular, G gloss, B reflection)
+are used when present. Missing textures show a black/magenta checker.
+
+The viewport is an approximation for previewing, not the game renderer.
 """
 
 import io
@@ -16,6 +26,10 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from . import kn5
 
 MAX_TEXTURE_SIZE = 2048
+SHADOW_SIZE = 2048
+MISSING = '__missing__'
+PREVIEW_SAMPLERS = ('txDiffuse', 'txNormal', 'txMaps')
+
 
 def decode_texture(data: bytes):
   """Returns (width, height, RGBA bytes) or None."""
@@ -31,22 +45,30 @@ def decode_texture(data: bytes):
   return im.width, im.height, im.tobytes()
 
 
+def missing_texture(size=64, cells=8):
+  """Black and magenta checker, like the Source engine's missing texture."""
+  y, x = np.mgrid[0:size, 0:size] // (size // cells)
+  on = (x + y) % 2 == 0
+  img = np.zeros((size, size, 4), np.uint8)
+  img[..., 3] = 255
+  img[on] = (255, 0, 220, 255)
+  return size, size, img.tobytes()
+
+
 class Batch:
   """All meshes sharing one material, in one vertex/index buffer."""
-  __slots__ = ('material', 'vertices', 'indices', 'ranges', 'texture',
-               'blend', 'alpha_test', 'color')
+  __slots__ = ('material', 'vertices', 'indices', 'ranges', 'textures')
 
 
 class Scene:
   def __init__(self):
     self.batches = []
-    self.mesh_names = []   # index -> name/path
+    self.mesh_names = []
+    self.mesh_nodes = []
     self.mesh_default_visible = []
-    self.textures = {}     # name -> bytes (from kn5 + overrides)
-    self.decoded = {}      # name -> (w, h, rgba) or None
+    self.decoded = {}      # texture name -> (w, h, rgba) or None
     self.bounds = (np.zeros(3), np.ones(3))
     self.stats = {}
-    self.files = []
 
 
 _TEX_CACHE = {}
@@ -67,22 +89,28 @@ def build_from_model(model) -> Scene:
   `scene.mesh_nodes[i]` is the kn5.Node drawn as mesh index i.
   """
   scene = Scene()
-  scene.mesh_nodes = []
   meshes = model.meshes()
   groups = {}
   lo = np.full(3, np.inf)
   hi = np.full(3, -np.inf)
   n_verts = n_tris = 0
-  world_pos = []
-  for i, (node, world, path) in enumerate(meshes):
+  world = []
+  for i, (node, w, path) in enumerate(meshes):
     v = node.vertices
-    rot = world[:3, :3]
-    pos = v['pos'].astype(np.float64) @ rot + world[3, :3]
+    rot = w[:3, :3]
+    pos = v['pos'].astype(np.float64) @ rot + w[3, :3]
     nrm = v['normal'].astype(np.float64) @ rot
-    lens = np.linalg.norm(nrm, axis=1, keepdims=True)
-    lens[lens == 0] = 1
-    world_pos.append((pos.astype(np.float32), (nrm / lens).astype(np.float32),
-                      np.ascontiguousarray(v['uv'])))
+    tan = v['tangent'].astype(np.float64) @ rot
+    for a in (nrm, tan):
+      lens = np.linalg.norm(a, axis=1, keepdims=True)
+      lens[lens == 0] = 1
+      a /= lens
+    vv = np.empty((len(pos), 11), dtype=np.float32)
+    vv[:, 0:3] = pos
+    vv[:, 3:6] = nrm
+    vv[:, 6:8] = v['uv']
+    vv[:, 8:11] = tan
+    world.append(vv)
     scene.mesh_nodes.append(node)
     scene.mesh_names.append(path)
     scene.mesh_default_visible.append(True)
@@ -95,103 +123,253 @@ def build_from_model(model) -> Scene:
     verts, idx, ranges = [], [], []
     base = ioff = 0
     for mi in ids:
-      pos, nrm, uv = world_pos[mi]
+      vv = world[mi]
       node = meshes[mi][0]
-      vv = np.empty((len(pos), 8), dtype=np.float32)
-      vv[:, 0:3] = pos
-      vv[:, 3:6] = nrm
-      vv[:, 6:8] = uv
-      verts.append(vv)
       ii = node.indices.astype(np.uint32)
-      ii = ii[ii < len(pos)] if len(ii) and ii.max() >= len(pos) else ii
+      if len(ii) and ii.max() >= len(vv):
+        ii = np.zeros(0, np.uint32)
       ii = ii[:len(ii) - len(ii) % 3]
+      verts.append(vv)
       idx.append(ii + base)
       ranges.append((mi, ioff, len(ii)))
-      base += len(pos)
+      base += len(vv)
       ioff += len(ii)
-      n_verts += len(pos)
+      n_verts += len(vv)
       n_tris += len(ii) // 3
     b = Batch()
     b.material = mat
-    b.vertices = np.concatenate(verts) if verts else np.zeros((0, 8), np.float32)
+    b.vertices = np.concatenate(verts) if verts else np.zeros((0, 11), np.float32)
     b.indices = np.concatenate(idx) if idx else np.zeros(0, np.uint32)
     b.ranges = ranges
-    b.texture = mat.texture('txDiffuse') if mat else None
-    b.blend = bool(mat and mat.blend == kn5.BLEND_ALPHA)
-    b.alpha_test = bool(mat and (mat.alpha_tested or
-                                 mat.blend == kn5.BLEND_ALPHA_TO_COVERAGE))
-    b.color = (0.62, 0.62, 0.64)
     scene.batches.append(b)
   if not np.all(np.isfinite(lo)):
     lo, hi = np.zeros(3), np.ones(3)
   scene.bounds = (lo, hi)
-  for b in scene.batches:
-    if b.texture and b.texture not in scene.decoded:
-      t = model.texture(b.texture)
-      scene.decoded[b.texture] = _decode_cached(t) if t else None
+  decode_textures(scene, model)
   scene.stats = {'meshes': len(meshes), 'vertices': n_verts,
                  'triangles': n_tris, 'materials': len(model.materials),
                  'textures': len(model.textures)}
   return scene
 
 
-VERT_SHADER = '''
+def decode_textures(scene, model):
+  """Decodes the textures the preview uses; unknown names map to the
+  missing-texture checker."""
+  scene.decoded = {MISSING: missing_texture()}
+  for b in scene.batches:
+    if b.material is None:
+      continue
+    for s in b.material.samplers:
+      if s.name not in PREVIEW_SAMPLERS or not s.texture:
+        continue
+      if s.texture in scene.decoded:
+        continue
+      t = model.texture(s.texture)
+      scene.decoded[s.texture] = _decode_cached(t) if t else None
+
+
+# ---------------------------------------------------------------------------
+# Shaders
+# ---------------------------------------------------------------------------
+
+_SKY = '''
+uniform vec3 uSunDir;
+vec3 sky(vec3 d) {
+  d = normalize(d);
+  float t = d.y;
+  vec3 zenith = vec3(0.18, 0.36, 0.78);
+  vec3 horizon = vec3(0.78, 0.84, 0.92);
+  vec3 ground = vec3(0.26, 0.25, 0.23);
+  vec3 c = t > 0.0 ? mix(horizon, zenith, pow(t, 0.55))
+                   : mix(horizon * 0.85, ground, pow(min(-t * 4.0, 1.0), 0.6));
+  float s = max(dot(d, uSunDir), 0.0);
+  c += vec3(1.0, 0.92, 0.8) * (pow(s, 900.0) * 30.0 + pow(s, 12.0) * 0.35);
+  return c * 1.25;
+}
+vec3 tonemap(vec3 c) {
+  c = c * 0.85;
+  vec3 x = (c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14);
+  return pow(clamp(x, 0.0, 1.0), vec3(1.0 / 2.2));
+}
+'''
+
+MAIN_VS = '''
 #version 330 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUv;
+layout(location = 3) in vec3 aTangent;
 uniform mat4 uViewProj;
+uniform mat4 uLightViewProj;
+out vec3 vPos;
 out vec3 vNormal;
 out vec2 vUv;
-out vec3 vPos;
+out vec3 vTangent;
+out vec4 vLight;
 void main() {
+  vPos = aPos;
   vNormal = aNormal;
   vUv = aUv;
-  vPos = aPos;
+  vTangent = aTangent;
+  vLight = uLightViewProj * vec4(aPos, 1.0);
   gl_Position = uViewProj * vec4(aPos, 1.0);
 }
 '''
 
-FRAG_SHADER = '''
+MAIN_FS = '''
 #version 330 core
+in vec3 vPos;
 in vec3 vNormal;
 in vec2 vUv;
-in vec3 vPos;
-uniform sampler2D uTex;
-uniform bool uHasTex;
-uniform bool uAlphaTest;
-uniform bool uBlend;
-uniform vec3 uColor;
+in vec3 vTangent;
+in vec4 vLight;
+uniform sampler2D uDiffuse;
+uniform sampler2D uNormalMap;
+uniform sampler2D uMaps;
+uniform sampler2DShadow uShadow;
+uniform bool uHasDiffuse, uHasNormal, uHasMaps;
+uniform bool uAlphaTest, uBlend, uHighlight, uShadows, uGround, uLit;
+uniform vec3 uBaseColor;
+uniform float uKsAmbient, uKsDiffuse, uKsSpecular, uKsSpecularExp;
+uniform vec3 uEmissive;
+uniform bool uReflective, uAdditive;
+uniform float uFresnelC, uFresnelExp, uFresnelMax;
 uniform vec3 uEye;
-uniform vec3 uLight;
-uniform bool uHighlight;
+uniform float uGroundSize;
+''' + _SKY + '''
 out vec4 fragColor;
+
+float shadowAt(vec3 n) {
+  if (!uShadows) return 1.0;
+  vec3 p = vLight.xyz / vLight.w * 0.5 + 0.5;
+  if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 || p.z > 1.0)
+    return 1.0;
+  float bias = 0.0015 + 0.003 * (1.0 - abs(dot(n, uSunDir)));
+  vec2 texel = 1.0 / vec2(textureSize(uShadow, 0));
+  float sum = 0.0;
+  for (int x = -1; x <= 1; x++)
+    for (int y = -1; y <= 1; y++)
+      sum += texture(uShadow, vec3(p.xy + vec2(x, y) * texel * 1.5,
+                                   p.z - bias));
+  return sum / 9.0;
+}
+
 void main() {
-  vec4 base = uHasTex ? texture(uTex, vUv) : vec4(uColor, 1.0);
+  vec4 base = uHasDiffuse ? texture(uDiffuse, vUv) : vec4(uBaseColor, 1.0);
   if (uAlphaTest && base.a < 0.5) discard;
+  vec3 albedo = pow(base.rgb, vec3(2.2));
   vec3 n = normalize(vNormal);
   vec3 v = normalize(uEye - vPos);
-  if (dot(n, v) < 0.0) n = -n;          // two-sided lighting
-  float diff = max(dot(n, uLight), 0.0);
-  float head = max(dot(n, v), 0.0);
-  vec3 h = normalize(uLight + v);
-  float spec = pow(max(dot(n, h), 0.0), 48.0) * 0.25;
-  float sky = 0.5 + 0.5 * n.y;
-  vec3 lit = base.rgb * (0.28 + 0.22 * sky + 0.45 * diff + 0.2 * head) + spec;
-  if (uHighlight) lit = mix(lit, vec3(1.0, 0.55, 0.12), 0.5);
-  fragColor = vec4(lit, uBlend ? max(base.a, uHighlight ? 0.6 : 0.0) : 1.0);
+  if (!gl_FrontFacing) n = -n;
+  if (uHasNormal) {
+    vec3 t = vTangent - n * dot(n, vTangent);
+    if (dot(t, t) > 1e-8) {
+      t = normalize(t);
+      vec3 b = cross(n, t);
+      vec3 nm = texture(uNormalMap, vUv).xyz * 2.0 - 1.0;
+      n = normalize(t * nm.x - b * nm.y + n * max(nm.z, 0.05));
+    }
+  }
+  if (!uLit) {
+    fragColor = vec4(tonemap(albedo * 1.3), 1.0);
+    return;
+  }
+  vec4 maps = uHasMaps ? texture(uMaps, vUv) : vec4(1.0);
+  vec3 l = uSunDir;
+  vec3 h = normalize(l + v);
+  float ndl = max(dot(n, l), 0.0);
+  float sh = shadowAt(n);
+  vec3 sunCol = vec3(1.0, 0.95, 0.88) * 3.0;
+  vec3 ambCol = mix(vec3(0.42, 0.40, 0.37), vec3(0.62, 0.72, 0.92),
+                    0.5 + 0.5 * n.y) * 1.5;
+  if (uGround) {
+    vec2 g = vPos.xz / max(uGroundSize * 0.02, 0.5);
+    vec2 f = abs(fract(g) - 0.5);
+    float line = smoothstep(0.47, 0.5, max(f.x, f.y));
+    albedo = mix(vec3(0.20), vec3(0.28), line);
+  }
+  vec3 col = albedo * (ambCol * uKsAmbient + sunCol * uKsDiffuse * ndl * sh);
+  float ex = max(uKsSpecularExp * (uHasMaps ? max(maps.g, 0.05) : 1.0), 1.0);
+  col += sunCol * uKsSpecular * maps.r * pow(max(dot(n, h), 0.0), ex) * sh * ndl;
+  float f = 0.0;
+  if (uReflective) {
+    float ndv = max(dot(n, v), 0.0);
+    f = uFresnelC + (1.0 - uFresnelC) * pow(1.0 - ndv, max(uFresnelExp, 0.01));
+    f = clamp(f, 0.0, uFresnelMax) * maps.b;
+    vec3 env = sky(reflect(-v, n)) * mix(0.55, 1.0, sh);
+    col = uAdditive ? col + env * f : mix(col, env, f);
+  }
+  col += albedo * uEmissive;
+  if (uGround) {
+    float fade = clamp(1.0 - length(vPos.xz) / uGroundSize, 0.0, 1.0);
+    col = mix(sky(normalize(vPos - uEye)), col, fade);
+  }
+  vec3 outc = tonemap(col);
+  if (uHighlight) outc = mix(outc, vec3(1.0, 0.55, 0.12), 0.45);
+  float a = uBlend ? clamp(max(base.a, f), 0.0, 1.0) : 1.0;
+  if (uHighlight && uBlend) a = max(a, 0.6);
+  fragColor = vec4(outc, a);
 }
+'''
+
+SKY_VS = '''
+#version 330 core
+out vec2 vNdc;
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2) * 2.0 - 1.0;
+  vNdc = p;
+  gl_Position = vec4(p, 0.9999, 1.0);
+}
+'''
+
+SKY_FS = '''
+#version 330 core
+in vec2 vNdc;
+uniform mat4 uInvViewProj;
+uniform bool uStudio;
+''' + _SKY + '''
+out vec4 fragColor;
+void main() {
+  vec4 a = uInvViewProj * vec4(vNdc, -1.0, 1.0);
+  vec4 b = uInvViewProj * vec4(vNdc, 1.0, 1.0);
+  vec3 d = normalize(b.xyz / b.w - a.xyz / a.w);
+  vec3 c = uStudio ? mix(vec3(0.05), vec3(0.16), 0.5 + 0.5 * d.y) : sky(d);
+  fragColor = vec4(uStudio ? c : tonemap(c), 1.0);
+}
+'''
+
+DEPTH_VS = '''
+#version 330 core
+layout(location = 0) in vec3 aPos;
+uniform mat4 uLightViewProj;
+void main() { gl_Position = uLightViewProj * vec4(aPos, 1.0); }
+'''
+
+DEPTH_FS = '''
+#version 330 core
+void main() {}
 '''
 
 
 def _perspective(fovy, aspect, near, far):
   f = 1.0 / math.tan(math.radians(fovy) / 2)
-  m = np.zeros((4, 4), dtype=np.float32)
+  m = np.zeros((4, 4), dtype=np.float64)
   m[0, 0] = f / aspect
   m[1, 1] = f
   m[2, 2] = (far + near) / (near - far)
   m[2, 3] = 2 * far * near / (near - far)
   m[3, 2] = -1
+  return m
+
+
+def _ortho(l, r, b, t, n, f):
+  m = np.identity(4)
+  m[0, 0] = 2 / (r - l)
+  m[1, 1] = 2 / (t - b)
+  m[2, 2] = -2 / (f - n)
+  m[0, 3] = -(r + l) / (r - l)
+  m[1, 3] = -(t + b) / (t - b)
+  m[2, 3] = -(f + n) / (f - n)
   return m
 
 
@@ -203,7 +381,7 @@ def _look_at(eye, target, up):
     s = np.cross(f, np.array([0, 0, 1.0]))
   s = s / np.linalg.norm(s)
   u = np.cross(s, f)
-  m = np.identity(4, dtype=np.float32)
+  m = np.identity(4)
   m[0, :3] = s
   m[1, :3] = u
   m[2, :3] = -f
@@ -211,6 +389,11 @@ def _look_at(eye, target, up):
   m[1, 3] = -np.dot(u, eye)
   m[2, 3] = np.dot(f, eye)
   return m
+
+
+def _prop(mat, name, default):
+  p = mat.prop(name) if mat is not None else None
+  return p.a if p is not None else default
 
 
 class GLBatch:
@@ -221,6 +404,8 @@ class ModelView(QOpenGLWidget):
   """Orbit camera: left drag rotates, right/middle drag pans, wheel zooms,
   double-click centres on the point under the cursor, F frames the model."""
 
+  SUN = np.array([0.62, 0.58, 0.52]) / np.linalg.norm([0.62, 0.58, 0.52])
+
   def __init__(self, parent=None):
     super().__init__(parent)
     self.setFocusPolicy(Qt.StrongFocus)
@@ -230,13 +415,21 @@ class ModelView(QOpenGLWidget):
     self._pending_textures = None
     self._gl_batches = []
     self._gl_textures = {}
-    self._program = None
+    self._ground = None
+    self._shadow_fbo = None
+    self._shadow_tex = None
+    self._shadow_dirty = True
+    self._programs = None
     self.visible = []
     self.selected = set()
     self.use_textures = True
     self.wireframe = False
+    self.shadows = True
+    self.ground = True
+    self.environment = 'sky'      # 'sky' or 'studio'
+    self.lit = True
     self.yaw = math.radians(35)
-    self.pitch = math.radians(18)
+    self.pitch = math.radians(14)
     self.distance = 5.0
     self.target = np.zeros(3)
     self.radius = 1.0
@@ -249,8 +442,13 @@ class ModelView(QOpenGLWidget):
     self.scene = scene
     self.visible = list(scene.mesh_default_visible)
     self.selected = {i for i in self.selected if i < len(self.visible)}
+    self._shadow_dirty = True
     if not keep_camera:
       self.frame()
+    self.update()
+
+  def set_textures(self, decoded):
+    self._pending_textures = decoded
     self.update()
 
   def set_selected(self, indices):
@@ -258,18 +456,21 @@ class ModelView(QOpenGLWidget):
     self._rebuild_ranges()
     self.update()
 
-  def set_textures(self, decoded):
-    self._pending_textures = decoded
-    self.update()
-
   def set_visible(self, idx, on):
     self.visible[idx] = on
+    self._shadow_dirty = True
     self._rebuild_ranges()
     self.update()
 
   def set_all_visible(self, values):
     self.visible = list(values)
+    self._shadow_dirty = True
     self._rebuild_ranges()
+    self.update()
+
+  def materials_changed(self):
+    """Call after material values/blend changed (no geometry change)."""
+    self._shadow_dirty = True
     self.update()
 
   def frame(self):
@@ -278,21 +479,27 @@ class ModelView(QOpenGLWidget):
     lo, hi = self.scene.bounds
     self.target = (lo + hi) / 2
     self.radius = max(float(np.linalg.norm(hi - lo)) / 2, 0.01)
-    self.distance = self.radius / math.tan(math.radians(22.5)) * 1.1
+    self.distance = self.radius / math.tan(math.radians(22.5)) * 1.15
     self.update()
 
-  # GL
+  # GL setup
   def initializeGL(self):
     from OpenGL import GL
     try:
-      self._program = self._link(GL)
+      self._programs = {
+        'main': self._link(GL, MAIN_VS, MAIN_FS),
+        'sky': self._link(GL, SKY_VS, SKY_FS),
+        'depth': self._link(GL, DEPTH_VS, DEPTH_FS),
+      }
     except Exception as exc:
       self.gl_error = str(exc)
+      self._programs = None
       return
+    self._sky_vao = GL.glGenVertexArrays(1)
     GL.glEnable(GL.GL_DEPTH_TEST)
     GL.glDisable(GL.GL_CULL_FACE)
 
-  def _link(self, GL):
+  def _link(self, GL, vs, fs):
     def compile_(src, kind):
       sh = GL.glCreateShader(kind)
       GL.glShaderSource(sh, src)
@@ -301,17 +508,37 @@ class ModelView(QOpenGLWidget):
         raise RuntimeError(GL.glGetShaderInfoLog(sh).decode())
       return sh
     prog = GL.glCreateProgram()
-    GL.glAttachShader(prog, compile_(VERT_SHADER, GL.GL_VERTEX_SHADER))
-    GL.glAttachShader(prog, compile_(FRAG_SHADER, GL.GL_FRAGMENT_SHADER))
+    GL.glAttachShader(prog, compile_(vs, GL.GL_VERTEX_SHADER))
+    GL.glAttachShader(prog, compile_(fs, GL.GL_FRAGMENT_SHADER))
     GL.glLinkProgram(prog)
     if not GL.glGetProgramiv(prog, GL.GL_LINK_STATUS):
       raise RuntimeError(GL.glGetProgramInfoLog(prog).decode())
-    self._uniforms = {
-      n: GL.glGetUniformLocation(prog, n) for n in
-      ['uViewProj', 'uTex', 'uHasTex', 'uAlphaTest', 'uBlend', 'uColor',
-       'uEye', 'uLight', 'uHighlight']
-    }
-    return prog
+    cache = {}
+
+    def loc(name):
+      if name not in cache:
+        cache[name] = GL.glGetUniformLocation(prog, name)
+      return cache[name]
+    return prog, loc
+
+  def _make_vao(self, GL, vertices, indices):
+    vao = GL.glGenVertexArrays(1)
+    GL.glBindVertexArray(vao)
+    vbo = GL.glGenBuffers(1)
+    GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo)
+    GL.glBufferData(GL.GL_ARRAY_BUFFER, vertices.nbytes, vertices,
+                    GL.GL_STATIC_DRAW)
+    ebo = GL.glGenBuffers(1)
+    GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, ebo)
+    GL.glBufferData(GL.GL_ELEMENT_ARRAY_BUFFER, indices.nbytes, indices,
+                    GL.GL_STATIC_DRAW)
+    stride = 44
+    for loc_, size, off in ((0, 3, 0), (1, 3, 12), (2, 2, 24), (3, 3, 32)):
+      GL.glEnableVertexAttribArray(loc_)
+      GL.glVertexAttribPointer(loc_, size, GL.GL_FLOAT, False, stride,
+                               ctypes.c_void_p(off))
+    GL.glBindVertexArray(0)
+    return vao, vbo, ebo
 
   def _upload_scene(self, GL, scene):
     self._free_gl(GL)
@@ -320,27 +547,26 @@ class ModelView(QOpenGLWidget):
         continue
       g = GLBatch()
       g.src = b
-      g.vao = GL.glGenVertexArrays(1)
-      GL.glBindVertexArray(g.vao)
-      g.vbo = GL.glGenBuffers(1)
-      GL.glBindBuffer(GL.GL_ARRAY_BUFFER, g.vbo)
-      GL.glBufferData(GL.GL_ARRAY_BUFFER, b.vertices.nbytes,
-                      b.vertices, GL.GL_STATIC_DRAW)
-      g.ebo = GL.glGenBuffers(1)
-      GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, g.ebo)
-      GL.glBufferData(GL.GL_ELEMENT_ARRAY_BUFFER, b.indices.nbytes,
-                      b.indices, GL.GL_STATIC_DRAW)
-      stride = 32
-      for loc, size, off in ((0, 3, 0), (1, 3, 12), (2, 2, 24)):
-        GL.glEnableVertexAttribArray(loc)
-        GL.glVertexAttribPointer(loc, size, GL.GL_FLOAT, False, stride,
-                                 ctypes.c_void_p(off))
-      GL.glBindVertexArray(0)
+      g.vao, g.vbo, g.ebo = self._make_vao(GL, b.vertices, b.indices)
       self._gl_batches.append(g)
-      # The CPU copies are no longer needed
       b.vertices = None
       b.indices = None
+    # Ground quad
+    lo, hi = scene.bounds
+    size = max(float(np.linalg.norm(hi - lo)) * 6, 20.0)
+    c = (lo + hi) / 2
+    y = lo[1] - max(1e-3, (hi[1] - lo[1]) * 0.001)
+    quad = np.array([
+      [c[0] - size, y, c[2] - size, 0, 1, 0, 0, 0, 1, 0, 0],
+      [c[0] + size, y, c[2] - size, 0, 1, 0, 1, 0, 1, 0, 0],
+      [c[0] + size, y, c[2] + size, 0, 1, 0, 1, 1, 1, 0, 0],
+      [c[0] - size, y, c[2] + size, 0, 1, 0, 0, 1, 1, 0, 0],
+    ], np.float32)
+    self._ground = self._make_vao(GL, quad, np.array([0, 2, 1, 0, 3, 2],
+                                                     np.uint32))
+    self._ground_size = size
     self._rebuild_ranges()
+    self._shadow_dirty = True
 
   def _upload_textures(self, GL, decoded):
     if self._gl_textures:
@@ -356,10 +582,12 @@ class ModelView(QOpenGLWidget):
       GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0,
                       GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, rgba)
       GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+      nearest = name == MISSING
       GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER,
-                         GL.GL_LINEAR_MIPMAP_LINEAR)
+                         GL.GL_NEAREST_MIPMAP_LINEAR if nearest
+                         else GL.GL_LINEAR_MIPMAP_LINEAR)
       GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER,
-                         GL.GL_LINEAR)
+                         GL.GL_NEAREST if nearest else GL.GL_LINEAR)
       GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_REPEAT)
       GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_REPEAT)
       self._gl_textures[name] = tex
@@ -369,9 +597,12 @@ class ModelView(QOpenGLWidget):
       GL.glDeleteVertexArrays(1, [g.vao])
       GL.glDeleteBuffers(2, [g.vbo, g.ebo])
     self._gl_batches = []
+    if self._ground:
+      GL.glDeleteVertexArrays(1, [self._ground[0]])
+      GL.glDeleteBuffers(2, [self._ground[1], self._ground[2]])
+      self._ground = None
 
   def _rebuild_ranges(self):
-    """Merge contiguous visible meshes into as few draw calls as possible."""
     for g in self._gl_batches:
       out = []
       for mi, off, cnt in g.src.ranges:
@@ -384,25 +615,83 @@ class ModelView(QOpenGLWidget):
           out.append([off, cnt, sel])
       g.draw_ranges = out
 
-  def _matrices(self):
+  # Matrices
+  def _camera(self):
     w = max(self.width(), 1)
     h = max(self.height(), 1)
     cp = math.cos(self.pitch)
-    direction = np.array([
-      cp * math.sin(self.yaw), math.sin(self.pitch), cp * math.cos(self.yaw),
-    ])
+    direction = np.array([cp * math.sin(self.yaw), math.sin(self.pitch),
+                          cp * math.cos(self.yaw)])
     eye = self.target + direction * self.distance
     near = max(self.distance * 0.005, self.radius * 0.0005, 0.001)
-    far = self.distance + self.radius * 4 + 10
+    far = self.distance + self.radius * 12 + 50
     proj = _perspective(45.0, w / h, near, far)
     view = _look_at(eye, self.target, np.array([0, 1.0, 0]))
     return proj @ view, eye
 
+  def _light_matrix(self):
+    lo, hi = self.scene.bounds
+    c = (lo + hi) / 2
+    r = max(float(np.linalg.norm(hi - lo)) / 2, 0.01) * 1.05
+    eye = c + self.SUN * r * 3
+    view = _look_at(eye, c, np.array([0, 1.0, 0]))
+    return _ortho(-r, r, -r, r, r * 0.5, r * 5.5) @ view
+
+  # Rendering
+  def _ensure_shadow_fbo(self, GL):
+    if self._shadow_fbo is not None:
+      return
+    self._shadow_tex = GL.glGenTextures(1)
+    GL.glBindTexture(GL.GL_TEXTURE_2D, self._shadow_tex)
+    GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_DEPTH_COMPONENT24,
+                    SHADOW_SIZE, SHADOW_SIZE, 0, GL.GL_DEPTH_COMPONENT,
+                    GL.GL_FLOAT, None)
+    for k, v in ((GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR),
+                 (GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR),
+                 (GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE),
+                 (GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE),
+                 (GL.GL_TEXTURE_COMPARE_MODE, GL.GL_COMPARE_REF_TO_TEXTURE),
+                 (GL.GL_TEXTURE_COMPARE_FUNC, GL.GL_LEQUAL)):
+      GL.glTexParameteri(GL.GL_TEXTURE_2D, k, v)
+    self._shadow_fbo = GL.glGenFramebuffers(1)
+    GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._shadow_fbo)
+    GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_DEPTH_ATTACHMENT,
+                              GL.GL_TEXTURE_2D, self._shadow_tex, 0)
+    GL.glDrawBuffer(GL.GL_NONE)
+    GL.glReadBuffer(GL.GL_NONE)
+
+  def _render_shadow(self, GL, light_vp):
+    self._ensure_shadow_fbo(GL)
+    GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._shadow_fbo)
+    GL.glViewport(0, 0, SHADOW_SIZE, SHADOW_SIZE)
+    GL.glEnable(GL.GL_DEPTH_TEST)
+    GL.glDepthFunc(GL.GL_LESS)
+    GL.glDepthMask(GL.GL_TRUE)
+    GL.glDisable(GL.GL_BLEND)
+    GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_FILL)
+    GL.glClear(GL.GL_DEPTH_BUFFER_BIT)
+    prog, loc = self._programs['depth']
+    GL.glUseProgram(prog)
+    GL.glUniformMatrix4fv(loc('uLightViewProj'), 1, GL.GL_TRUE,
+                          light_vp.astype(np.float32))
+    GL.glEnable(GL.GL_POLYGON_OFFSET_FILL)
+    GL.glPolygonOffset(1.5, 4.0)
+    for g in self._gl_batches:
+      m = g.src.material
+      if m is not None and m.blend == kn5.BLEND_ALPHA:
+        continue
+      GL.glBindVertexArray(g.vao)
+      for off, cnt, _sel in g.draw_ranges:
+        GL.glDrawElements(GL.GL_TRIANGLES, cnt, GL.GL_UNSIGNED_INT,
+                          ctypes.c_void_p(off * 4))
+    GL.glDisable(GL.GL_POLYGON_OFFSET_FILL)
+    self._shadow_dirty = False
+
   def paintGL(self):
     from OpenGL import GL
-    GL.glClearColor(0.16, 0.17, 0.19, 1.0)
+    GL.glClearColor(0.12, 0.13, 0.15, 1.0)
     GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
-    if self._program is None:
+    if self._programs is None:
       return
     if self._pending_scene is not None:
       self._upload_scene(GL, self._pending_scene)
@@ -411,56 +700,140 @@ class ModelView(QOpenGLWidget):
     if self._pending_textures is not None:
       self._upload_textures(GL, self._pending_textures)
       self._pending_textures = None
-    self._render(GL)
+    self._render(GL, self.defaultFramebufferObject())
 
-  def _render(self, GL):
-    if not self._gl_batches:
+  def _render(self, GL, target_fbo, size=None):
+    if not self._gl_batches or self.scene is None:
       return
-    vp, eye = self._matrices()
-    light = np.array([0.4, 0.8, 0.35])
-    light /= np.linalg.norm(light)
-    GL.glUseProgram(self._program)
-    u = self._uniforms
-    GL.glUniformMatrix4fv(u['uViewProj'], 1, GL.GL_TRUE, vp.astype(np.float32))
-    GL.glUniform3f(u['uEye'], *eye)
-    GL.glUniform3f(u['uLight'], *light)
-    GL.glUniform1i(u['uTex'], 0)
-    GL.glActiveTexture(GL.GL_TEXTURE0)
+    ratio = self.devicePixelRatioF()
+    w, h = size or (int(self.width() * ratio), int(self.height() * ratio))
+    vp, eye = self._camera()
+    light_vp = self._light_matrix()
+    if self.shadows and self.lit and self._shadow_dirty:
+      self._render_shadow(GL, light_vp)
+    GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, target_fbo)
+    GL.glViewport(0, 0, w, h)
+    GL.glEnable(GL.GL_DEPTH_TEST)
+    GL.glDepthFunc(GL.GL_LESS)
+    GL.glDepthMask(GL.GL_TRUE)
+    GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
+
+    # Background
+    prog, loc = self._programs['sky']
+    GL.glUseProgram(prog)
+    GL.glUniformMatrix4fv(loc('uInvViewProj'), 1, GL.GL_TRUE,
+                          np.linalg.inv(vp).astype(np.float32))
+    GL.glUniform3f(loc('uSunDir'), *self.SUN)
+    GL.glUniform1i(loc('uStudio'), int(self.environment != 'sky'))
+    GL.glDepthMask(GL.GL_FALSE)
+    GL.glBindVertexArray(self._sky_vao)
+    GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+    GL.glDepthMask(GL.GL_TRUE)
+
+    prog, loc = self._programs['main']
+    GL.glUseProgram(prog)
+    GL.glUniformMatrix4fv(loc('uViewProj'), 1, GL.GL_TRUE, vp.astype(np.float32))
+    GL.glUniformMatrix4fv(loc('uLightViewProj'), 1, GL.GL_TRUE,
+                          light_vp.astype(np.float32))
+    GL.glUniform3f(loc('uEye'), *eye)
+    GL.glUniform3f(loc('uSunDir'), *self.SUN)
+    GL.glUniform1i(loc('uDiffuse'), 0)
+    GL.glUniform1i(loc('uNormalMap'), 1)
+    GL.glUniform1i(loc('uMaps'), 2)
+    GL.glUniform1i(loc('uShadow'), 3)
+    GL.glUniform1i(loc('uLit'), int(self.lit))
+    use_shadow = self.shadows and self.lit and self._shadow_tex is not None
+    GL.glUniform1i(loc('uShadows'), int(use_shadow))
+    GL.glActiveTexture(GL.GL_TEXTURE3)
+    GL.glBindTexture(GL.GL_TEXTURE_2D, self._shadow_tex or 0)
+    GL.glUniform1i(loc('uGround'), 0)
     GL.glPolygonMode(GL.GL_FRONT_AND_BACK,
                      GL.GL_LINE if self.wireframe else GL.GL_FILL)
-    opaque = [g for g in self._gl_batches if not g.src.blend]
-    blended = [g for g in self._gl_batches if g.src.blend]
+
+    opaque = [g for g in self._gl_batches
+              if not (g.src.material and g.src.material.blend == kn5.BLEND_ALPHA)]
+    blended = [g for g in self._gl_batches if g not in opaque]
     GL.glDisable(GL.GL_BLEND)
-    GL.glDepthMask(GL.GL_TRUE)
     for g in opaque:
-      self._draw(GL, g)
+      self._draw(GL, loc, g)
+
+    if self.ground and self._ground and not self.wireframe:
+      GL.glUniform1i(loc('uGround'), 1)
+      GL.glUniform1f(loc('uGroundSize'), self._ground_size)
+      self._set_material(GL, loc, None)
+      GL.glUniform1i(loc('uHighlight'), 0)
+      GL.glBindVertexArray(self._ground[0])
+      GL.glDrawElements(GL.GL_TRIANGLES, 6, GL.GL_UNSIGNED_INT,
+                        ctypes.c_void_p(0))
+      GL.glUniform1i(loc('uGround'), 0)
+
     GL.glEnable(GL.GL_BLEND)
     GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
     GL.glDepthMask(GL.GL_FALSE)
     for g in blended:
-      self._draw(GL, g)
+      self._draw(GL, loc, g)
     GL.glDepthMask(GL.GL_TRUE)
     GL.glDisable(GL.GL_BLEND)
     GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_FILL)
     GL.glBindVertexArray(0)
 
-  def _draw(self, GL, g):
+  def _bind(self, GL, unit, name):
+    tex = None
+    if name is not None:
+      tex = self._gl_textures.get(name)
+      if tex is None:
+        tex = self._gl_textures.get(MISSING)
+    GL.glActiveTexture(GL.GL_TEXTURE0 + unit)
+    GL.glBindTexture(GL.GL_TEXTURE_2D, tex or 0)
+    return tex is not None
+
+  def _set_material(self, GL, loc, m):
+    """Uploads the uniforms of a kn5.Material (None = neutral grey)."""
+    def tex_name(sampler):
+      if m is None:
+        return None
+      t = m.texture(sampler)
+      return t if t else None
+
+    diffuse = tex_name('txDiffuse') if self.use_textures else None
+    if m is not None and self.use_textures and diffuse is None:
+      # No diffuse texture: the game renders these white; show the checker
+      # so the problem is visible.
+      diffuse = MISSING
+    normal = tex_name('txNormal') if self.use_textures else None
+    maps = tex_name('txMaps') if self.use_textures else None
+    GL.glUniform1i(loc('uHasDiffuse'), int(self._bind(GL, 0, diffuse)))
+    GL.glUniform1i(loc('uHasNormal'), int(self._bind(GL, 1, normal)
+                                          and normal in self._gl_textures))
+    GL.glUniform1i(loc('uHasMaps'), int(self._bind(GL, 2, maps)
+                                        and maps in self._gl_textures))
+    GL.glUniform3f(loc('uBaseColor'), 0.72, 0.72, 0.74)
+    blend = m is not None and m.blend == kn5.BLEND_ALPHA
+    atest = m is not None and (m.alpha_tested or
+                               m.blend == kn5.BLEND_ALPHA_TO_COVERAGE)
+    GL.glUniform1i(loc('uBlend'), int(blend))
+    GL.glUniform1i(loc('uAlphaTest'), int(atest and diffuse is not None))
+    GL.glUniform1f(loc('uKsAmbient'), _prop(m, 'ksAmbient', 0.45))
+    GL.glUniform1f(loc('uKsDiffuse'), _prop(m, 'ksDiffuse', 0.45))
+    GL.glUniform1f(loc('uKsSpecular'), _prop(m, 'ksSpecular', 0.05))
+    GL.glUniform1f(loc('uKsSpecularExp'), _prop(m, 'ksSpecularEXP', 20.0))
+    em = m.prop('ksEmissive') if m is not None else None
+    ev = em.c if em is not None else (0.0, 0.0, 0.0)
+    GL.glUniform3f(loc('uEmissive'), *[float(x) for x in ev])
+    has_fresnel = m is not None and m.prop('fresnelMaxLevel') is not None
+    GL.glUniform1i(loc('uReflective'), int(has_fresnel))
+    GL.glUniform1i(loc('uAdditive'), int(_prop(m, 'isAdditive', 0.0) > 0.5))
+    GL.glUniform1f(loc('uFresnelC'), _prop(m, 'fresnelC', 0.0))
+    GL.glUniform1f(loc('uFresnelExp'), _prop(m, 'fresnelEXP', 5.0))
+    GL.glUniform1f(loc('uFresnelMax'), _prop(m, 'fresnelMaxLevel', 0.0))
+
+  def _draw(self, GL, loc, g):
     if not g.draw_ranges:
       return
-    u = self._uniforms
-    b = g.src
-    tex = self._gl_textures.get(b.texture) if self.use_textures else None
-    GL.glUniform1i(u['uHasTex'], 1 if tex else 0)
-    GL.glUniform1i(u['uAlphaTest'], 1 if (b.alpha_test and tex) else 0)
-    GL.glUniform1i(u['uBlend'], 1 if b.blend else 0)
-    color = b.color if (tex or not self.use_textures) or not b.texture \
-      else (0.55, 0.55, 0.58)
-    GL.glUniform3f(u['uColor'], *color)
-    if tex:
-      GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
+    self._set_material(GL, loc, g.src.material)
     GL.glBindVertexArray(g.vao)
     for off, cnt, sel in g.draw_ranges:
-      GL.glUniform1i(u['uHighlight'], 1 if sel else 0)
+      GL.glUniform1i(loc('uHighlight'), 1 if sel else 0)
       GL.glDrawElements(GL.GL_TRIANGLES, cnt, GL.GL_UNSIGNED_INT,
                         ctypes.c_void_p(off * 4))
 
@@ -507,12 +880,11 @@ class ModelView(QOpenGLWidget):
     size = QtCore.QSize(int(self.width() * ratio), int(self.height() * ratio))
     fbo = QOpenGLFramebufferObject(
       size, QOpenGLFramebufferObject.CombinedDepthStencil)
-    fbo.bind()
-    GL.glViewport(0, 0, size.width(), size.height())
-    GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
     wire, self.wireframe = self.wireframe, False
-    self._render(GL)
-    self.wireframe = wire
+    ground, self.ground = self.ground, False
+    self._render(GL, fbo.handle(), (size.width(), size.height()))
+    self.wireframe, self.ground = wire, ground
+    fbo.bind()
     x = int(e.position().x() * ratio)
     y = int((self.height() - e.position().y()) * ratio)
     depth = GL.glReadPixels(x, y, 1, 1, GL.GL_DEPTH_COMPONENT, GL.GL_FLOAT)
@@ -522,17 +894,14 @@ class ModelView(QOpenGLWidget):
     self.doneCurrent()
     if depth >= 1.0:
       return
-    vp, eye = self._matrices()
-    ndc = np.array([
-      2 * e.position().x() / self.width() - 1,
-      1 - 2 * e.position().y() / self.height(),
-      2 * depth - 1, 1.0,
-    ])
+    vp, eye = self._camera()
+    ndc = np.array([2 * e.position().x() / self.width() - 1,
+                    1 - 2 * e.position().y() / self.height(),
+                    2 * depth - 1, 1.0])
     world = np.linalg.inv(vp) @ ndc
     world = world[:3] / world[3]
-    old_eye = eye
     self.target = world
-    self.distance = max(float(np.linalg.norm(old_eye - world)) * 0.6,
+    self.distance = max(float(np.linalg.norm(eye - world)) * 0.6,
                         self.radius * 0.002)
     self.update()
 

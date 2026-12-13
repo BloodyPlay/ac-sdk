@@ -208,6 +208,14 @@ class Editor(QtWidgets.QMainWindow):
     self.a_wire = self._act('Wireframe', self._toggle_wire, 'W')
     self.a_wire.setCheckable(True)
     self.a_shot = self._act('Screenshot…', self._screenshot)
+    self.a_shadows = self._act('Shadows', self._toggle_shadows)
+    self.a_ground = self._act('Ground', self._toggle_ground)
+    self.a_sky = self._act('Sky background', self._toggle_sky)
+    self.a_lit = self._act('Lighting', self._toggle_lit, 'L',
+                           'Off = show plain textures without shading')
+    for a in (self.a_shadows, self.a_ground, self.a_sky, self.a_lit):
+      a.setCheckable(True)
+      a.setChecked(True)
     self.a_about = self._act('About', self._about)
 
     mb = self.menuBar()
@@ -216,8 +224,10 @@ class Editor(QtWidgets.QMainWindow):
               self.a_save, self.a_export, None, self.a_quit):
       m.addSeparator() if a is None else m.addAction(a)
     self.m_view = mb.addMenu('&View')
-    for a in (self.a_fit, self.a_tex, self.a_wire, self.a_shot):
+    for a in (self.a_fit, self.a_tex, self.a_lit, self.a_shadows,
+              self.a_ground, self.a_sky, self.a_wire, self.a_shot):
       self.m_view.addAction(a)
+    self.m_view.addSeparator()
     mb.addMenu('&Help').addAction(self.a_about)
 
     tb = self.addToolBar('Main')
@@ -225,6 +235,7 @@ class Editor(QtWidgets.QMainWindow):
     tb.setMovable(False)
     for a in (self.a_open_fbx, self.a_open_kn5, self.a_reimport, None,
               self.a_save, self.a_export, None, self.a_fit, self.a_tex,
+              self.a_lit, self.a_shadows, self.a_ground, self.a_sky,
               self.a_wire):
       tb.addSeparator() if a is None else tb.addAction(a)
 
@@ -702,6 +713,8 @@ class Editor(QtWidgets.QMainWindow):
             item.setText(1, m.name)
     if kind in ('render', 'shader'):
       self._refresh_timer.start()
+    else:
+      self.view.materials_changed()
     self._set_dirty(True)
     self._issues_timer.start()
 
@@ -870,6 +883,22 @@ class Editor(QtWidgets.QMainWindow):
   def _toggle_wire(self, on):
     self.view.wireframe = on
     self.view.update()
+
+  def _toggle_shadows(self, on):
+    self.view.shadows = on
+    self.view.materials_changed()
+
+  def _toggle_ground(self, on):
+    self.view.ground = on
+    self.view.update()
+
+  def _toggle_sky(self, on):
+    self.view.environment = 'sky' if on else 'studio'
+    self.view.update()
+
+  def _toggle_lit(self, on):
+    self.view.lit = on
+    self.view.materials_changed()
 
   def _screenshot(self):
     img = self.view.grabFramebuffer()

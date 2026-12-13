@@ -20,8 +20,11 @@ acsdk/
   convert.py   Scene -> KN5 (materials, textures, nodes, tangents, 65535 split)
   shaders.py   AC shader presets (samplers, properties, defaults, hints)
   project.py   Per-model settings saved as <file>.fbx.acsdk.json
-  viewer.py    OpenGL viewport (from acmm-gui's kn5_viewer.py) building from
-               an in-memory KN5, with selection highlight
+  viewer.py    OpenGL viewport with AC-style shading (see its docstring):
+               ksAmbient/ksDiffuse/ksSpecular/EXP, txNormal, txMaps,
+               fresnel sky reflections (isAdditive), ksEmissive, alpha,
+               shadow map, sky + ground, ACES tonemap. Missing textures
+               show a black/magenta checker. Material values are read live.
   ui/editor.py Main window: docks Scene / Materials / Textures / Properties /
                Issues, File actions, import dialog, dark theme
   ui/panels.py NodePanel, MaterialPanel, TexturePanel
@@ -39,6 +42,7 @@ tests/         (planned) pytest suite
 | `kn5.py` | Done. Reads/writes versions 5 and 6, meshes, skinned meshes, all flags. Round trip is byte-identical on test files. |
 | `fbx.py` | Works on 22/23 assimp sample files (one is a corrupted test file, gives a clean error). Hierarchy, Lcl/pre/post rotation, pivots, geometric transforms, rotation order, axis + unit conversion, normals/UV mapping modes, multi-material, embedded textures (binary and base64 chunks). Verified: world bounds match ufbx on all 23 readable assimp samples (tests/test_fbx.py). |
 | `convert.py` | Done (first version). One KN5 NODE per FBX model (with its local matrix), mesh children named `NAME` or `NAME_SUB<i>` per material (ksEditor convention), split above 65535 vertices, tangents computed, bounding spheres. Writes KN5 version 5. |
+| Material import | FBX DiffuseColor/Opacity/Specular/ShininessExponent/ReflectionFactor/Emissive are mapped to AC shaders and values (`convert.material_from_scene`), plus name hints (glass, paint, chrome, metal). Untextured materials get a 4x4 DDS colour texture (`<name>_color.dds`), because AC renders them white otherwise. |
 | `shaders.py` | Done. Default values are reasonable starting points, not taken from the game. |
 | `project.py` | Done. Round trip tested (extract -> apply reproduces identical KN5). |
 | Validation | Done (`acsdk/validate.py`, profiles generic/car/track), used by the editor's Issues panel. |
@@ -99,3 +103,6 @@ moppius/blender-assetto-corsa-tools (Python writer).
   Set ASSIMP_FBX_DIR to assimp/test/models/FBX for the four reference tests.
 - 2026-12-13 (Claude): merged Codex's patch into main; changed the duplicate
   name rule so a NODE and its mesh may share a name. CODEX_TASK.md is done.
+- 2026-12-13 (Claude): AC-style viewport renderer, FBX material mapping,
+  colour textures, missing-texture checker, View toggles (lighting, shadows,
+  ground, sky).
