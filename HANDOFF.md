@@ -138,3 +138,6 @@ moppius/blender-assetto-corsa-tools (Python writer).
   Physics wheel placement checked on the same car: within 5-10 mm on Z;
   Y differs 1-4 cm (no suspension sag / ROD_LENGTH / pitch yet).
   Not done: CSP ext_config.ini material overrides.
+- 2026-12-13 (Claude): static spring sag in carphysics (front wheels of the
+  real test car now within 2 mm in Y); wheel rotation check only looks at the
+  tilt of the node's X axis (90° about X from Blender exports is fine).

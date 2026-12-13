@@ -14,7 +14,10 @@ using data":
   tyres.ini       [FRONT]/[REAR] (or _N for the default compound) RADIUS,
                   WIDTH
 
-Not modelled: suspension travel at rest (ROD_LENGTH, spring sag), camber,
+Static sag is included: the car sits on its springs, so each wheel moves up
+by the deflection of (sprung corner load) = k x + p x^2, with the corner
+load from car.ini TOTALMASS, CG_LOCATION and HUB_MASS, k = SPRING_RATE and
+p = PROGRESSIVE_SPRING_RATE. Not modelled: ROD_LENGTH, bump stops, camber,
 toe and GRAPHICS_PITCH_ROTATION. Positions are in model space: +X left,
 +Y up; the front direction is taken from the model's own wheels.
 """
@@ -100,12 +103,27 @@ def load_layout(data_dir, front_sign=1) -> PhysicsLayout | None:
     lay.values[f'{section}/{key}'] = v
     return v
 
+  mass = _num(car.get('BASIC', 'TOTALMASS')) if car is not None else None
   wb = need(susp, 'suspensions.ini', 'BASIC', 'WHEELBASE', 2.6)
   cgl = need(susp, 'suspensions.ini', 'BASIC', 'CG_LOCATION', 0.5)
   axles = {}
+  sag = {}
   for axle in ('FRONT', 'REAR'):
     axles[axle] = (need(susp, 'suspensions.ini', axle, 'TRACK', 1.5),
                    need(susp, 'suspensions.ini', axle, 'BASEY', 0.0))
+    k = _num(susp.get(axle, 'SPRING_RATE'))
+    p = _num(susp.get(axle, 'PROGRESSIVE_SPRING_RATE'), 0.0) or 0.0
+    hub = _num(susp.get(axle, 'HUB_MASS'), 0.0) or 0.0
+    frac = cgl if axle == 'FRONT' else 1 - cgl
+    x = 0.0
+    if mass and k and k > 0:
+      load = max(0.0, mass * frac / 2 - hub) * 9.81
+      if p > 0:
+        x = (-k + (k * k + 4 * p * load) ** 0.5) / (2 * p)
+      else:
+        x = load / k
+    sag[axle] = x
+    lay.values[f'{axle}/SAG'] = x
   offset = np.zeros(3)
   if car is not None and car.get('BASIC', 'GRAPHICS_OFFSET') is not None:
     v = _vec(car.get('BASIC', 'GRAPHICS_OFFSET'))
@@ -125,7 +143,7 @@ def load_layout(data_dir, front_sign=1) -> PhysicsLayout | None:
     track, basey = axles[axle]
     z = (wb * (1 - cgl)) if c[1] == 'F' else -(wb * cgl)
     side = 1 if c[0] == 'L' else -1
-    centre = cg + np.array([side * track / 2, -basey, s * z])
+    centre = cg + np.array([side * track / 2, -basey + sag[axle], s * z])
     for kind in ('WHEEL', 'SUSP'):
       name = f'{kind}_{c}'
       gx = _num(susp.get('GRAPHICS_OFFSETS', name), 0.0)

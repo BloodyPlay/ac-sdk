@@ -58,3 +58,14 @@ def test_missing_data(tmp_path):
   lay = carphysics.load_layout(str(tmp_path))
   assert 'car.ini: [BASIC] GRAPHICS_OFFSET' in lay.missing
   assert 'suspensions.ini: [FRONT] TRACK' in lay.missing
+
+
+def test_static_sag(tmp_path):
+  (tmp_path / 'suspensions.ini').write_text(
+    SUSP.replace('BASEY=-0.1\n', 'BASEY=-0.1\nSPRING_RATE=100000\nHUB_MASS=50\n'))
+  (tmp_path / 'car.ini').write_text(CAR + 'TOTALMASS=1000\n')
+  lay = carphysics.load_layout(str(tmp_path))
+  # front corner: (1000 * 0.6 / 2 - 50) kg * 9.81 / 100000 N/m = 0.02453 m
+  assert abs(lay.values['FRONT/SAG'] - 0.02453) < 1e-5
+  assert abs(lay.positions['WHEEL_LF'][1] - (0.2 + 0.1 + 0.02453)) < 1e-5
+  assert lay.values['REAR/SAG'] == 0.0      # no spring rate given

@@ -166,7 +166,11 @@ def analyze(model: kn5.KN5) -> CarReport:
       s.parent = parent
       s.position = world[3, :3].copy()
       if s.is_dummy:
-        s.rotation_deg = _rotation_deviation(world[:3, :3])
+        # Wheels spin around their node's X axis: only a tilt of that axis
+        # matters (a 90° turn around X, common in Blender exports, is fine).
+        x_axis = world[0, :3] / max(np.linalg.norm(world[0, :3]), 1e-9)
+        s.rotation_deg = math.degrees(math.acos(
+          max(-1.0, min(1.0, abs(float(x_axis[0]))))))
       meshes = list(_subtree_meshes(node, world))
       s.meshes = [(m.name, len(m.vertices) if m.vertices is not None else 0)
                   for m, _w in meshes]
@@ -195,9 +199,10 @@ def analyze(model: kn5.KN5) -> CarReport:
       issues.append(Issue('warning', 'No tyre/rim meshes inside; the wheel '
                           'will be invisible.', s.name))
     if s.rotation_deg > 1.0:
-      issues.append(Issue('warning', f'Rotated by {s.rotation_deg:.1f}°; '
-                          'wheel and suspension dummies should not be '
-                          'rotated (reset the empty\'s rotation).', s.name))
+      issues.append(Issue('warning', f'The wheel axis (the node\'s X axis) is '
+                          f'tilted by {s.rotation_deg:.1f}° from the car\'s '
+                          'X axis; the wheel will wobble when it spins.',
+                          s.name))
     if s.bbox is not None and s.position is not None:
       off = s.center - s.position
       if np.linalg.norm(off) > 0.02:
