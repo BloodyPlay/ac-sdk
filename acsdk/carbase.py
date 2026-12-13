@@ -54,6 +54,8 @@ _MESH_SECTIONS = {
   'lights.ini': (r'(LIGHT|BRAKE)_(\d+)', ('NAME',)),
   'mirrors.ini': (r'(MIRROR)_(\d+)', ('NAME',)),
   'blurred_objects.ini': (r'(OBJECT)_(\d+)', ('NAME',)),
+  # AC crashes in CarAvatar::initPhysics when a damage object is missing
+  'damage.ini': (r'(VISUAL_OBJECT)_(\d+)', ('NAME',)),
 }
 # Files whose content is all about the donor's model: emptied
 _RESET = ('animations.ini', 'extra_animations.ini', 'wing_animations.ini',
@@ -278,7 +280,21 @@ def fit(files, model, model_file, car_name):
   for fname in _RESET:
     if fname in files:
       files[fname] = b'[HEADER]\nVERSION=1\n'
-  return notes, sizes, (blo, bhi)
+  # Collision box: body footprint, from a little above the tyre contact
+  # patch to the roof (a box reaching the ground would lift the car).
+  ground = min(pos[c][1] - (wheels[c][1][0] / 2 if wheels[c][1] else 0.3)
+               for c in pos)
+  clo = blo.copy()
+  chi = bhi.copy()
+  clo[1] = max(blo[1], ground + 0.10)
+  if chi[1] - clo[1] < 0.1:
+    chi[1] = clo[1] + 0.3
+  shadows = _doc(files, 'ambient_shadows.ini')
+  if 'ambient_shadows.ini' in files:
+    shadows.set('SETTINGS', 'WIDTH', _fmt((bhi[0] - blo[0]) / 2))
+    shadows.set('SETTINGS', 'LENGTH', _fmt((bhi[2] - blo[2]) / 2))
+    files['ambient_shadows.ini'] = shadows.text().encode('utf-8')
+  return notes, sizes, (clo, chi), offset
 
 
 def _drop_missing(doc, pattern, keys, names):
@@ -346,10 +362,12 @@ def collider_kn5(lo, hi) -> bytes:
   return kn5.write(model)
 
 
-def colliders_ini(lo, hi):
-  c = (lo + hi) / 2
+def colliders_ini(lo, hi, graphics_offset=(0, 0, 0)):
+  """colliders.ini box. Coordinates are relative to the CG (model space +
+  GRAPHICS_OFFSET); the key is CENTRE, AC ignores CENTER."""
+  c = (lo + hi) / 2 + np.asarray(graphics_offset, float)
   size = hi - lo
-  return ('[COLLIDER_0]\nCENTER=' + ','.join(_fmt(v) for v in c) +
+  return ('[COLLIDER_0]\nCENTRE=' + ','.join(_fmt(v) for v in c) +
           '\nSIZE=' + ','.join(_fmt(v) for v in size) +
           '\nGROUND_ENABLE=1\n').encode()
 
@@ -411,7 +429,7 @@ def build_base(model, car_dir, donor_dir, model_file=None, car_name=None):
     except (OSError, ValueError):
       car_name = car_id
   files, source = read_donor(donor_dir)
-  notes, sizes, (lo, hi) = fit(files, model, model_file, car_name)
+  notes, sizes, (lo, hi), offset = fit(files, model, model_file, car_name)
 
   data = os.path.join(car_dir, 'data')
   backup = None
@@ -424,7 +442,7 @@ def build_base(model, car_dir, donor_dir, model_file=None, car_name=None):
     with open(os.path.join(data, name), 'wb') as fp:
       fp.write(content)
   with open(os.path.join(data, 'colliders.ini'), 'wb') as fp:
-    fp.write(colliders_ini(lo, hi))
+    fp.write(colliders_ini(lo, hi, offset))
   # data.acd beats the data folder in the game: move it out of the way
   acd = os.path.join(car_dir, 'data.acd')
   if os.path.isfile(acd):
@@ -506,3 +524,49 @@ def check_folder(car_dir):
   except (OSError, ValueError):
     out.append(('warning', 'ui/ui_car.json is missing or broken.'))
   return out
+
+
+def missing_references(model, car_dir):
+  """Entries in data/ that name nodes the model does not have, and
+  animations whose .ksanim file is missing: [(level, text)]."""
+  out = []
+  data = os.path.join(car_dir, 'data')
+  if not os.path.isdir(data):
+    return out
+  names = {n.name for n, _w, _p in model.root.walk()}
+  for fname, (pattern, keys) in _MESH_SECTIONS.items():
+    p = os.path.join(data, fname)
+    if not os.path.isfile(p):
+      continue
+    doc = IniDoc.load(p)
+    rx = re.compile(pattern)
+    for sec in doc.sections:
+      if not rx.fullmatch(sec):
+        continue
+      for k in keys:
+        v = (doc.get(sec, k) or '').split(';')[0].strip()
+        if v and v not in names:
+          level = 'error' if fname == 'damage.ini' else 'warning'
+          out.append((level, f'data/{fname} [{sec}] {k}={v}: no such node in '
+                      'the model' + (' (the game crashes)' if level == 'error'
+                                     else '')))
+  for fname in ('animations.ini', 'wing_animations.ini',
+                'extra_animations.ini'):
+    p = os.path.join(data, fname)
+    if not os.path.isfile(p):
+      continue
+    doc = IniDoc.load(p)
+    for sec in doc.sections:
+      f = (doc.get(sec, 'FILE') or '').split(';')[0].strip()
+      if f and not os.path.isfile(os.path.join(car_dir, 'animations', f)):
+        out.append(('error', f'data/{fname} [{sec}]: animations/{f} is '
+                    'missing'))
+  p = os.path.join(data, 'colliders.ini')
+  if os.path.isfile(p):
+    doc = IniDoc.load(p)
+    for sec in doc.sections:
+      if sec.startswith('COLLIDER_') and doc.get(sec, 'CENTRE') is None:
+        out.append(('error', f'data/colliders.ini [{sec}]: CENTRE is missing '
+                    '(CENTER is not read by AC)'))
+  return out
+

@@ -158,3 +158,12 @@ moppius/blender-assetto-corsa-tools (Python writer).
   data.acd), health check on open/save, default year is now a number.
   Verified on the real test car with a VDC BMW E92 data.acd as donor:
   physics wheels match the model's to 0.1 mm. Materials (CSP) postponed.
+- 2026-12-14 (Claude): second crash report after Build car base (donor: an
+  Audi RS4 data.acd). Physics loaded fine; crash in CarAvatar::initPhysics
+  right after the collider. Fixed: damage.ini VISUAL_OBJECT_n entries naming
+  donor nodes are dropped/renumbered (most likely cause); colliders.ini used
+  CENTER (AC reads CENTRE) and model-space coords — now CENTRE relative to
+  the CG, box bottom 10 cm above the tyre contact; ambient_shadows.ini sized
+  to the body. Health check also lists data entries naming missing nodes,
+  missing .ksanim files and CENTER-only colliders (missing_references()).
+

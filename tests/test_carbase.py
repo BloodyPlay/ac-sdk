@@ -94,3 +94,35 @@ def test_build_fits_wheels_and_writes_everything(tmp_path):
   assert kn5.read(str(car / 'collider.kn5')).meshes()
   assert json.loads((car / 'ui' / 'ui_car.json').read_text())['year']
   assert (car / 'body_shadow.png').is_file()
+
+
+def test_damage_objects_and_collider(tmp_path):
+  model = _car_model()
+  donor = _donor(tmp_path)
+  car = tmp_path / 'c2'
+  car.mkdir()
+  DONOR_EXTRA = dict(DONOR)
+  DONOR_EXTRA['damage.ini'] = (b'[DAMAGE]\nINITIAL_LEVEL=20\n[VISUAL_OBJECT_0]\n'
+                               b'NAME=donor_bumper ; x\n[VISUAL_OBJECT_1]\n'
+                               b'NAME=BODY\n')
+  (donor / 'data.acd').write_bytes(acdfile.write_bytes(
+    DONOR_EXTRA, acdfile.new_crypt_key('donor_car')))
+  # an old broken data folder is reported
+  (car / 'data').mkdir()
+  (car / 'data' / 'damage.ini').write_text('[VISUAL_OBJECT_0]\nNAME=nope\n')
+  (car / 'data' / 'colliders.ini').write_text('[COLLIDER_0]\nCENTER=0,0,0\n')
+  bad = carbase.missing_references(model, car)
+  assert sum(lv == 'error' for lv, _ in bad) == 2
+
+  carbase.build_base(model, car, donor, 'c2.kn5')
+  assert carbase.missing_references(model, car) == []
+  dmg = IniDoc.load(car / 'data' / 'damage.ini')
+  assert dmg.get('VISUAL_OBJECT_0', 'NAME').startswith('BODY')
+  assert 'VISUAL_OBJECT_1' not in dmg.sections
+  col = IniDoc.load(car / 'data' / 'colliders.ini')
+  centre = [float(v) for v in col.get('COLLIDER_0', 'CENTRE').split(',')]
+  size = [float(v) for v in col.get('COLLIDER_0', 'SIZE').split(',')]
+  off = [float(v) for v in IniDoc.load(car / 'data' / 'car.ini')
+         .get('BASIC', 'GRAPHICS_OFFSET').split(',')]
+  # box bottom in model space is above the tyre contact patch (y=0)
+  assert centre[1] - off[1] - size[1] / 2 >= 0.09

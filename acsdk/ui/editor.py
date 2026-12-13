@@ -851,6 +851,8 @@ class Editor(QtWidgets.QMainWindow):
       return []
     from .. import carbase
     problems = carbase.check_folder(self.car.work_dir)
+    if self.model is not None:
+      problems += carbase.missing_references(self.model, self.car.work_dir)
     self.import_notes = [n for n in self.import_notes
                          if not n[1].startswith('[car] ')]
     for level, text in problems:
