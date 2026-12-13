@@ -34,7 +34,9 @@ acsdk/
   acdata.py    AC .ini / .lut / .rto editing that keeps comments and layout
   carphysics.py  Where the game puts the wheels (suspensions.ini, car.ini
                GRAPHICS_OFFSET, tyres.ini), like CM's "Align using data";
-               the editor watches data/ and rebuilds on every file save
+               the editor polls data/ (mtime+size, 400 ms) and rebuilds on every save;
+               QFileSystemWatcher was dropped: on Windows it stops after
+               editors replace files a few times
   ui/car_window.py   Car structure window (top view, slots, fixes)
   ui/data_window.py  Car data window (INI form with comment hints, LUT graph)
   ui/save_car.py     Save car mod dialog

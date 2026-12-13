@@ -177,11 +177,13 @@ class Editor(QtWidgets.QMainWindow):
     self._issues_timer.timeout.connect(self._refresh_issues)
     # Live updates: any save of a file in the car's data folder (from the
     # Car data window or any text editor) rebuilds the car, like CM.
-    self._watcher = QtCore.QFileSystemWatcher(self)
-    self._watcher.fileChanged.connect(self._data_file_changed)
-    self._watcher.directoryChanged.connect(self._data_file_changed)
-    self._watch_timer = QtCore.QTimer(self, singleShot=True, interval=250)
-    self._watch_timer.timeout.connect(self._data_files_settled)
+    # Polling file times is used instead of QFileSystemWatcher, which on
+    # Windows stops reporting after editors replace files a few times.
+    self._data_snapshot = None
+    self._data_pending = None
+    self._poll_timer = QtCore.QTimer(self, interval=400)
+    self._poll_timer.timeout.connect(self._poll_data)
+    self._poll_timer.start()
     g = self.settings.value('geometry')
     if g is not None:
       self.restoreGeometry(g)
@@ -1103,29 +1105,45 @@ class Editor(QtWidgets.QMainWindow):
     self._issues_timer.start()
 
   # Viewport ----------------------------------------------------------------
+  def _snapshot_data(self):
+    """{file name: (mtime_ns, size)} of the car's data files."""
+    if self.car is None:
+      return None
+    out = {}
+    try:
+      with os.scandir(self.car.data_dir) as it:
+        for e in it:
+          if e.is_file() and e.name.lower().endswith(('.ini', '.lut', '.rto')):
+            st = e.stat()
+            out[e.name.lower()] = (st.st_mtime_ns, st.st_size)
+    except OSError:
+      return None
+    return out
+
   def _watch_data(self):
-    w = self._watcher
-    if w.files():
-      w.removePaths(w.files())
-    if w.directories():
-      w.removePaths(w.directories())
-    if self.car is None or not os.path.isdir(self.car.data_dir):
+    """Remembers the current state of the data folder."""
+    self._data_snapshot = self._snapshot_data()
+    self._data_pending = None
+
+  def _poll_data(self):
+    if self.car is None or self.model is None:
       return
-    d = self.car.data_dir
-    files = [os.path.join(d, f) for f in os.listdir(d)
-             if f.lower().endswith(('.ini', '.lut', '.rto'))]
-    w.addPath(d)
-    if files:
-      w.addPaths(files)
-
-  def _data_file_changed(self, _path):
-    self._watch_timer.start()     # editors write files in several steps
-
-  def _data_files_settled(self):
-    self._watch_data()            # re-add files replaced by atomic saves
-    if self.data_window is not None and self.data_window.isVisible():
-      self.data_window.reload_clean_files()
-    self._physics_changed()
+    snap = self._snapshot_data()
+    if snap is None or snap == self._data_snapshot:
+      self._data_pending = None
+      return
+    # Wait until the files stop changing (editors write in several steps)
+    if snap != self._data_pending:
+      self._data_pending = snap
+      return
+    self._data_snapshot = snap
+    self._data_pending = None
+    try:
+      if self.data_window is not None and self.data_window.isVisible():
+        self.data_window.reload_clean_files()
+      self._physics_changed()
+    except Exception as exc:     # never stop polling because of one bad save
+      self.statusBar().showMessage(f'Could not apply car data: {exc}', 8000)
 
   def _compute_physics(self):
     """Reads the car's data folder: where the game puts the wheels."""
