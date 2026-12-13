@@ -38,6 +38,7 @@ python ac_sdk_editor.py car.fbx    # open a file directly
 - **Car › Car structure** (Ctrl+K): top view of the wheels, the WHEEL_/SUSP_/STEER_HR/COCKPIT nodes AC needs, attached meshes, checks (missing nodes, off-centre pivots, rotated wheels, wrong side, calipers on the wheel) and one-click fixes.
 - **Car mod folder**: importing an FBX creates a temporary car folder named after the model (data, ui, skins, texture, animations, extension, sfx). **Save** asks where to put it — by default `content/cars` of your game — and can copy physics from another car.
 - **Car › Car data** (Ctrl+D): edit car.ini, engine.ini, suspensions.ini, tyres.ini… as a form with the files' own comments as descriptions, .lut/.rto tables with a graph, or as text. Comments and layout are kept; originals are saved as .bak.
+- **Live physics preview**: like Content Manager, the wheels are shown where the game puts them (suspensions.ini, car.ini GRAPHICS_OFFSET, tyres.ini sizes as translucent tyres). The data folder is watched: save a file — in Car data or any text editor — and the car updates immediately. Toggle in Car › Align wheels to physics data.
 - Objects without a material and missing textures get placeholders on import (black/magenta checker) so the game still starts; the import report lists them.
 - Viewport: drag to rotate, right/middle drag to pan, wheel to zoom, double-click to focus, F to frame.
 

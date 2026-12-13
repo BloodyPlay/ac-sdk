@@ -57,7 +57,8 @@ def missing_texture(size=64, cells=8):
 
 class Batch:
   """All meshes sharing one material, in one vertex/index buffer."""
-  __slots__ = ('material', 'vertices', 'indices', 'ranges', 'textures')
+  __slots__ = ('material', 'vertices', 'indices', 'ranges', 'textures',
+               'ghost')
 
 
 class Scene:
@@ -83,11 +84,15 @@ def _decode_cached(tex):
   return _TEX_CACHE[key]
 
 
-def build_from_model(model) -> Scene:
+def build_from_model(model, mesh_offsets=None, ghosts=None) -> Scene:
   """Builds a renderable scene from an in-memory kn5.KN5 model.
 
   `scene.mesh_nodes[i]` is the kn5.Node drawn as mesh index i.
+  `mesh_offsets` maps id(mesh node) to a world offset (used to show the
+  wheels where the car's physics data puts them). `ghosts` is a list of
+  (positions, normals, indices) drawn as translucent overlays.
   """
+  mesh_offsets = mesh_offsets or {}
   scene = Scene()
   meshes = model.meshes()
   groups = {}
@@ -99,6 +104,8 @@ def build_from_model(model) -> Scene:
     v = node.vertices
     rot = w[:3, :3]
     pos = v['pos'].astype(np.float64) @ rot + w[3, :3]
+    if id(node) in mesh_offsets:
+      pos = pos + mesh_offsets[id(node)]
     nrm = v['normal'].astype(np.float64) @ rot
     tan = v['tangent'].astype(np.float64) @ rot
     for a in (nrm, tan):
@@ -141,6 +148,19 @@ def build_from_model(model) -> Scene:
     b.vertices = np.concatenate(verts) if verts else np.zeros((0, 11), np.float32)
     b.indices = np.concatenate(idx) if idx else np.zeros(0, np.uint32)
     b.ranges = ranges
+    b.ghost = False
+    scene.batches.append(b)
+  for gpos, gnrm, gidx in ghosts or []:
+    vv = np.zeros((len(gpos), 11), np.float32)
+    vv[:, 0:3] = gpos
+    vv[:, 3:6] = gnrm
+    vv[:, 8:11] = (1, 0, 0)
+    b = Batch()
+    b.material = None
+    b.vertices = vv
+    b.indices = gidx.astype(np.uint32)
+    b.ranges = [(-1, 0, len(gidx))]
+    b.ghost = True
     scene.batches.append(b)
   if not np.all(np.isfinite(lo)):
     lo, hi = np.zeros(3), np.ones(3)
@@ -236,6 +256,7 @@ uniform bool uReflective, uAdditive;
 uniform float uFresnelC, uFresnelExp, uFresnelMax;
 uniform vec3 uEye;
 uniform float uGroundSize;
+uniform bool uGhost;
 ''' + _SKY + '''
 out vec4 fragColor;
 
@@ -255,6 +276,13 @@ float shadowAt(vec3 n) {
 }
 
 void main() {
+  if (uGhost) {
+    vec3 gn = normalize(vNormal);
+    float rim = 1.0 - abs(dot(gn, normalize(uEye - vPos)));
+    fragColor = vec4(mix(vec3(0.15, 0.75, 1.0), vec3(0.7, 0.95, 1.0), rim),
+                     0.22 + 0.45 * rim);
+    return;
+  }
   vec4 base = uHasDiffuse ? texture(uDiffuse, vUv) : vec4(uBaseColor, 1.0);
   if (uAlphaTest && base.a < 0.5) discard;
   vec3 albedo = pow(base.rgb, vec3(2.2));
@@ -428,6 +456,7 @@ class ModelView(QOpenGLWidget):
     self.ground = True
     self.environment = 'sky'      # 'sky' or 'studio'
     self.lit = True
+    self.show_ghosts = True
     self.yaw = math.radians(35)
     self.pitch = math.radians(14)
     self.distance = 5.0
@@ -606,7 +635,8 @@ class ModelView(QOpenGLWidget):
     for g in self._gl_batches:
       out = []
       for mi, off, cnt in g.src.ranges:
-        if not self.visible[mi] or cnt == 0:
+        if cnt == 0 or (mi < 0 and not self.show_ghosts) or \
+            (mi >= 0 and not self.visible[mi]):
           continue
         sel = mi in self.selected
         if out and out[-1][0] + out[-1][1] == off and out[-1][2] == sel:
@@ -678,7 +708,7 @@ class ModelView(QOpenGLWidget):
     GL.glPolygonOffset(1.5, 4.0)
     for g in self._gl_batches:
       m = g.src.material
-      if m is not None and m.blend == kn5.BLEND_ALPHA:
+      if g.src.ghost or (m is not None and m.blend == kn5.BLEND_ALPHA):
         continue
       GL.glBindVertexArray(g.vao)
       for off, cnt, _sel in g.draw_ranges:
@@ -750,9 +780,12 @@ class ModelView(QOpenGLWidget):
     GL.glPolygonMode(GL.GL_FRONT_AND_BACK,
                      GL.GL_LINE if self.wireframe else GL.GL_FILL)
 
-    opaque = [g for g in self._gl_batches
-              if not (g.src.material and g.src.material.blend == kn5.BLEND_ALPHA)]
-    blended = [g for g in self._gl_batches if g not in opaque]
+    ghosts = [g for g in self._gl_batches if g.src.ghost]
+    opaque = [g for g in self._gl_batches if not g.src.ghost and
+              not (g.src.material and g.src.material.blend == kn5.BLEND_ALPHA)]
+    blended = [g for g in self._gl_batches
+               if g not in opaque and not g.src.ghost]
+    GL.glUniform1i(loc('uGhost'), 0)
     GL.glDisable(GL.GL_BLEND)
     for g in opaque:
       self._draw(GL, loc, g)
@@ -772,6 +805,14 @@ class ModelView(QOpenGLWidget):
     GL.glDepthMask(GL.GL_FALSE)
     for g in blended:
       self._draw(GL, loc, g)
+    if ghosts and self.show_ghosts:
+      GL.glUniform1i(loc('uGhost'), 1)
+      for g in ghosts:
+        GL.glBindVertexArray(g.vao)
+        for off, cnt, _sel in g.draw_ranges:
+          GL.glDrawElements(GL.GL_TRIANGLES, cnt, GL.GL_UNSIGNED_INT,
+                            ctypes.c_void_p(off * 4))
+      GL.glUniform1i(loc('uGhost'), 0)
     GL.glDepthMask(GL.GL_TRUE)
     GL.glDisable(GL.GL_BLEND)
     GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_FILL)

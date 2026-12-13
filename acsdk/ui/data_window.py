@@ -73,7 +73,12 @@ class LutGraph(QtWidgets.QWidget):
 
 class DataWindow(QtWidgets.QMainWindow):
   """Lists data/ files; edits INI values in a form (comments as hints),
-  LUT/RTO tables with a graph, or any file as text."""
+  LUT/RTO tables with a graph, or any file as text.
+
+  `data_changed` is emitted after Save all and Reload, so the editor can
+  update the car (wheel placement from suspensions.ini etc.)."""
+
+  data_changed = QtCore.Signal()
 
   def __init__(self, parent=None):
     super().__init__(parent)
@@ -273,6 +278,7 @@ class DataWindow(QtWidgets.QMainWindow):
   def _reload(self):
     if self.folder:
       self.set_folder(self.folder, getattr(self, 'car_title', ''))
+      self.data_changed.emit()
 
   # Documents ---------------------------------------------------------------
   def _doc(self, path):
@@ -449,6 +455,32 @@ class DataWindow(QtWidgets.QMainWindow):
     elif self.tabs.widget(idx) is self.table_tab and isinstance(doc, LutDoc):
       self._fill_table(doc)
 
+  def reload_clean_files(self):
+    """Re-reads files changed on disk by another program, unless they
+    have unsaved edits here."""
+    for path in list(self.docs):
+      if path in self.dirty:
+        continue
+      if not os.path.isfile(path):
+        del self.docs[path]
+        continue
+      k = kind_of(path)
+      try:
+        if k == 'ini':
+          new = IniDoc.load(path)
+        elif k == 'lut':
+          new = LutDoc.load(path)
+        else:
+          new = read_text(path)[0]
+      except OSError:
+        continue
+      old = self.docs[path]
+      if (old if isinstance(old, str) else old.text()) != \
+          (new if isinstance(new, str) else new.text()):
+        self.docs[path] = new
+        if path == self.current:
+          self._file_selected()
+
   # Saving ------------------------------------------------------------------
   def _mark_dirty(self):
     self.dirty.add(self.current)
@@ -484,7 +516,9 @@ class DataWindow(QtWidgets.QMainWindow):
     self.dirty = set()
     self._fill_files_keep()
     self._update_title()
-    self.statusBar().showMessage('Saved (originals kept as .bak)', 5000)
+    self.statusBar().showMessage('Saved (originals kept as .bak); the car in '
+                                 'the editor was updated', 5000)
+    self.data_changed.emit()
     return True
 
   def _fill_files_keep(self):

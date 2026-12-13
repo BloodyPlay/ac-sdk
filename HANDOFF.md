@@ -32,6 +32,9 @@ acsdk/
   carfolder.py Car mod folder: temp folder on import, save to content/cars,
                donor physics, lods.ini, AC detection through Steam
   acdata.py    AC .ini / .lut / .rto editing that keeps comments and layout
+  carphysics.py  Where the game puts the wheels (suspensions.ini, car.ini
+               GRAPHICS_OFFSET, tyres.ini), like CM's "Align using data";
+               the editor watches data/ and rebuilds on every file save
   ui/car_window.py   Car structure window (top view, slots, fixes)
   ui/data_window.py  Car data window (INI form with comment hints, LUT graph)
   ui/save_car.py     Save car mod dialog
@@ -120,3 +123,7 @@ moppius/blender-assetto-corsa-tools (Python writer).
   textures. Not done yet: reading ksEditor's <model>.fbx.ini persistence
   (users have these next to their FBX), data.acd unpacking (see
   github.com/philippkosarev/acd), skin editing.
+- 2026-12-13 (Claude): live physics preview: wheels placed from car data,
+  ghost tyres from tyres.ini, QFileSystemWatcher on data/ (any editor's save
+  updates the SDK), model-vs-data comparison in Car structure. Not modelled:
+  suspension sag/ROD_LENGTH, camber/toe, GRAPHICS_PITCH_ROTATION.

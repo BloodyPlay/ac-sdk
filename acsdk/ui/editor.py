@@ -10,7 +10,8 @@ import traceback
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 
-from .. import __version__, carfolder, convert, fbx, kn5, project, viewer
+from .. import (__version__, carcheck, carfolder, carphysics, convert, fbx,
+               kn5, project, viewer)
 from .panels import MaterialPanel, NodePanel, TexturePanel
 
 APP = 'ac-sdk'
@@ -166,6 +167,7 @@ class Editor(QtWidgets.QMainWindow):
     self.car_window = None
     self.data_window = None
     self.car = None             # carfolder.CarProject
+    self.layout = None          # carphysics.PhysicsLayout from data/
     self.import_notes = []      # (level, message, target) kept in Issues
     self._build_actions()
     self._build_ui()
@@ -173,6 +175,13 @@ class Editor(QtWidgets.QMainWindow):
     self._refresh_timer.timeout.connect(self._rebuild_view)
     self._issues_timer = QtCore.QTimer(self, singleShot=True, interval=400)
     self._issues_timer.timeout.connect(self._refresh_issues)
+    # Live updates: any save of a file in the car's data folder (from the
+    # Car data window or any text editor) rebuilds the car, like CM.
+    self._watcher = QtCore.QFileSystemWatcher(self)
+    self._watcher.fileChanged.connect(self._data_file_changed)
+    self._watcher.directoryChanged.connect(self._data_file_changed)
+    self._watch_timer = QtCore.QTimer(self, singleShot=True, interval=250)
+    self._watch_timer.timeout.connect(self._data_files_settled)
     g = self.settings.value('geometry')
     if g is not None:
       self.restoreGeometry(g)
@@ -231,6 +240,16 @@ class Editor(QtWidgets.QMainWindow):
     self.a_open_car = self._act('Open car folder…', self.open_car_dialog,
                                 'Ctrl+Shift+O', 'Open a car mod from the game')
     self.a_show_car = self._act('Show car folder', self._show_car_folder)
+    self.a_align = self._act('Align wheels to physics data',
+                             self._toggle_align, None,
+                             'Show the wheels where the game puts them '
+                             '(suspensions.ini, car.ini)')
+    self.a_ghosts = self._act('Show physics tyres', self._toggle_ghosts, None,
+                              'Translucent tyres with the size from '
+                              'tyres.ini at the physics positions')
+    for a in (self.a_align, self.a_ghosts):
+      a.setCheckable(True)
+      a.setChecked(True)
 
     mb = self.menuBar()
     m = mb.addMenu('&File')
@@ -244,8 +263,8 @@ class Editor(QtWidgets.QMainWindow):
       self.m_view.addAction(a)
     self.m_view.addSeparator()
     m_car = mb.addMenu('&Car')
-    for a in (self.a_car, self.a_data, None, self.a_save_car, self.a_open_car,
-              self.a_show_car):
+    for a in (self.a_car, self.a_data, None, self.a_align, self.a_ghosts,
+              None, self.a_save_car, self.a_open_car, self.a_show_car):
       m_car.addSeparator() if a is None else m_car.addAction(a)
     mb.addMenu('&Help').addAction(self.a_about)
 
@@ -389,6 +408,8 @@ class Editor(QtWidgets.QMainWindow):
       a.setEnabled(has)
     for a in (self.a_data, self.a_save_car, self.a_show_car):
       a.setEnabled(has and self.car is not None)
+    for a in (self.a_align, self.a_ghosts):
+      a.setEnabled(has and self.layout is not None)
     self.a_reimport.setEnabled(has and self.source_kind == 'fbx')
 
   def _set_dirty(self, on=True):
@@ -613,6 +634,7 @@ class Editor(QtWidgets.QMainWindow):
     self._fill_textures()
     self.props.setCurrentWidget(self.props_empty)
     self.issues.clear()
+    self._compute_physics()
     self._rebuild_view(keep_camera=keep_camera)
     self._refresh_issues()
     self._update_actions()
@@ -700,7 +722,7 @@ class Editor(QtWidgets.QMainWindow):
       self._save_fbx_settings()
     self._set_dirty(False)
     self._update_car_label()
-    self._update_actions()
+    self._physics_changed()
     self.statusBar().showMessage(f'Car saved: {path}', 10000)
     if self.data_window is not None and self.data_window.isVisible():
       self.data_window.set_folder(self.car.data_dir, self.car.car_id)
@@ -771,11 +793,13 @@ class Editor(QtWidgets.QMainWindow):
             carfolder.write_lods(self.car.work_dir, self.car.model_file)
             self.statusBar().showMessage(
               f'Copied {len(done)} file(s) from {os.path.basename(d)}', 8000)
+            self._physics_changed()
           except FileNotFoundError as exc:
             QtWidgets.QMessageBox.warning(self, 'Car data', str(exc))
     from .data_window import DataWindow
     if self.data_window is None:
       self.data_window = DataWindow(self)
+      self.data_window.data_changed.connect(self._physics_changed)
     self.data_window.set_folder(data, self.car.car_id)
     self.data_window.show()
     self.data_window.raise_()
@@ -1079,11 +1103,56 @@ class Editor(QtWidgets.QMainWindow):
     self._issues_timer.start()
 
   # Viewport ----------------------------------------------------------------
+  def _watch_data(self):
+    w = self._watcher
+    if w.files():
+      w.removePaths(w.files())
+    if w.directories():
+      w.removePaths(w.directories())
+    if self.car is None or not os.path.isdir(self.car.data_dir):
+      return
+    d = self.car.data_dir
+    files = [os.path.join(d, f) for f in os.listdir(d)
+             if f.lower().endswith(('.ini', '.lut', '.rto'))]
+    w.addPath(d)
+    if files:
+      w.addPaths(files)
+
+  def _data_file_changed(self, _path):
+    self._watch_timer.start()     # editors write files in several steps
+
+  def _data_files_settled(self):
+    self._watch_data()            # re-add files replaced by atomic saves
+    if self.data_window is not None and self.data_window.isVisible():
+      self.data_window.reload_clean_files()
+    self._physics_changed()
+
+  def _compute_physics(self):
+    """Reads the car's data folder: where the game puts the wheels."""
+    self.layout = None
+    self._watch_data()
+    if self.model is None or self.car is None:
+      return
+    try:
+      report = carcheck.analyze(self.model)
+      self.layout = carphysics.load_layout(
+        self.car.data_dir, carphysics.front_sign_of(report))
+      self._physics_report = report
+    except Exception as exc:
+      self.layout = None
+      self.statusBar().showMessage(f'Could not read car data: {exc}', 8000)
+
   def _rebuild_view(self, keep_camera=True):
     if not self.model:
       return
+    offsets = ghosts = None
+    if self.layout is not None:
+      if self.a_align.isChecked():
+        offsets = carphysics.mesh_offsets(
+          self.model, carcheck.analyze(self.model), self.layout)
+      ghosts = carphysics.ghost_tyres(self.layout)
     try:
-      scene = viewer.build_from_model(self.model)
+      scene = viewer.build_from_model(self.model, offsets, ghosts)
     except Exception as exc:
       self._error('Viewport', f'{exc}\n\n{traceback.format_exc()}')
       return
@@ -1104,6 +1173,34 @@ class Editor(QtWidgets.QMainWindow):
   def _toggle_wire(self, on):
     self.view.wireframe = on
     self.view.update()
+
+  def _toggle_align(self, on):
+    self._rebuild_view()
+
+  def _toggle_ghosts(self, on):
+    self.view.show_ghosts = on
+    self.view._rebuild_ranges()
+    self.view.update()
+
+  def _physics_changed(self):
+    """Car data was saved or reloaded: update the car in the SDK."""
+    old = self.layout
+    self._compute_physics()
+    self._rebuild_view()
+    self._refresh_car_window()
+    self._update_actions()
+    if self.layout is None:
+      self.statusBar().showMessage('No suspensions.ini: wheels are shown '
+                                   'where the model has them.', 8000)
+      return
+    v = self.layout.values
+    msg = ('Car updated from data: wheelbase {:.3f} m, track {:.3f}/{:.3f} m'
+           .format(v.get('BASIC/WHEELBASE', 0), v.get('FRONT/TRACK', 0),
+                   v.get('REAR/TRACK', 0)))
+    if self.layout.missing:
+      msg += f' · missing: {", ".join(self.layout.missing[:3])}'
+    self.statusBar().showMessage(msg, 10000)
+    del old
 
   def _toggle_shadows(self, on):
     self.view.shadows = on
@@ -1181,7 +1278,8 @@ class Editor(QtWidgets.QMainWindow):
       self.car_window = CarStructureWindow(self)
       self.car_window.select_node.connect(self._select_node)
       self.car_window.model_changed.connect(self._car_fixed)
-    self.car_window.set_model(self.model, os.path.basename(self.source or ''))
+    self.car_window.set_model(self.model, os.path.basename(self.source or ''),
+                              self.layout)
     self.car_window.show()
     self.car_window.raise_()
     self.car_window.activateWindow()
@@ -1194,6 +1292,7 @@ class Editor(QtWidgets.QMainWindow):
       self.tree.scrollToItem(it)
 
   def _car_fixed(self):
+    self._compute_physics()
     self._fill_tree()
     self._set_dirty(True)
     self._rebuild_view()
@@ -1201,7 +1300,8 @@ class Editor(QtWidgets.QMainWindow):
 
   def _refresh_car_window(self):
     if self.car_window is not None and self.car_window.isVisible():
-      self.car_window.set_model(self.model, os.path.basename(self.source or ''))
+      self.car_window.set_model(self.model, os.path.basename(self.source or ''),
+                                self.layout)
 
   # Misc --------------------------------------------------------------------
   def _about(self):

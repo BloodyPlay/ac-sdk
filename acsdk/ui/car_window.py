@@ -221,6 +221,7 @@ class CarStructureWindow(QtWidgets.QMainWindow):
     self.resize(1150, 720)
     self.model = None
     self.report = None
+    self.layout = None
 
     central = QtWidgets.QWidget()
     lay = QtWidgets.QVBoxLayout(central)
@@ -243,12 +244,13 @@ class CarStructureWindow(QtWidgets.QMainWindow):
     rl.setContentsMargins(0, 0, 0, 0)
     self.table = QtWidgets.QTreeWidget()
     self.table.setHeaderLabels(['Node', 'Status', 'Position (x, y, z)',
-                                'Size', 'Attached meshes'])
+                                'In game (from data)', 'Size',
+                                'Attached meshes'])
     self.table.setRootIsDecorated(True)
     self.table.setAlternatingRowColors(True)
     self.table.itemSelectionChanged.connect(self._row_selected)
     hdr = self.table.header()
-    hdr.setSectionResizeMode(4, QtWidgets.QHeaderView.Stretch)
+    hdr.setSectionResizeMode(5, QtWidgets.QHeaderView.Stretch)
     rl.addWidget(self.table, 3)
 
     fixes = QtWidgets.QHBoxLayout()
@@ -278,8 +280,9 @@ class CarStructureWindow(QtWidgets.QMainWindow):
     self.setCentralWidget(central)
 
   # Data
-  def set_model(self, model, title=''):
+  def set_model(self, model, title='', layout=None):
     self.model = model
+    self.layout = layout
     self.setWindowTitle(f'Car structure — {title}' if title else
                         'Car structure')
     self.refresh()
@@ -290,6 +293,7 @@ class CarStructureWindow(QtWidgets.QMainWindow):
     keep = self._current_slot()
     self.report = carcheck.analyze(self.model)
     r = self.report
+    self._physics_issues()
     self.diagram.set_report(r)
     errors = sum(1 for i in r.issues if i.level == 'error')
     warns = sum(1 for i in r.issues if i.level == 'warning')
@@ -339,15 +343,26 @@ class CarStructureWindow(QtWidgets.QMainWindow):
       meshes = ', '.join(n for n, _v in s.meshes[:6])
       if len(s.meshes) > 6:
         meshes += f' … (+{len(s.meshes) - 6})'
-      it = QtWidgets.QTreeWidgetItem([name, status, pos, size, meshes])
+      phys = ''
+      if self.layout is not None and name in self.layout.positions:
+        pp = self.layout.positions[name]
+        phys = '{:+.3f}, {:+.3f}, {:+.3f}'.format(*pp)
+        if s.position is not None:
+          d = float(np.linalg.norm(pp - s.position))
+          phys += f'   (Δ {d * 1000:.0f} mm)'
+      if name.startswith('WHEEL_') and self.layout is not None:
+        t = self.layout.tyres.get('front' if name[7] == 'F' else 'rear')
+        if t:
+          size += f'   data ⌀ {t[0] * 2000:.0f} × {t[1] * 1000:.0f}'
+      it = QtWidgets.QTreeWidgetItem([name, status, pos, phys, size, meshes])
       it.setData(0, Qt.UserRole, name)
       it.setForeground(1, QtGui.QBrush(_state_color(state)))
       it.setToolTip(0, s.description)
       for mname, nv in s.meshes:
-        child = QtWidgets.QTreeWidgetItem(['', '', '', '', f'{mname}  '
+        child = QtWidgets.QTreeWidgetItem(['', '', '', '', '', f'{mname}  '
                                            f'({nv:,} vertices)'])
         child.setData(0, Qt.UserRole, name)
-        child.setForeground(4, QtGui.QBrush(COL_MUTED))
+        child.setForeground(5, QtGui.QBrush(COL_MUTED))
         it.addChild(child)
       g.addChild(it)
     self.table.expandAll()
@@ -355,9 +370,38 @@ class CarStructureWindow(QtWidgets.QMainWindow):
       g = self.table.topLevelItem(i)
       for j in range(g.childCount()):
         g.child(j).setExpanded(False)
-    for c in range(4):
+    for c in range(5):
       self.table.resizeColumnToContents(c)
     self.table.blockSignals(False)
+
+  def _physics_issues(self):
+    """Compare the model with where the car's data puts the wheels."""
+    lay = self.layout
+    r = self.report
+    if lay is None:
+      return
+    for name, pp in lay.positions.items():
+      s = r.slot(name)
+      if s is None or s.position is None:
+        continue
+      d = float(np.linalg.norm(pp - s.position))
+      if d > 0.005:
+        r.issues.append(carcheck.Issue(
+          'info', f'In game this node is moved {d * 1000:.0f} mm (to '
+          '{:+.3f}, {:+.3f}, {:+.3f}) by the car data.'.format(*pp), name))
+    for c in carcheck.CORNERS:
+      s = r.slot(f'WHEEL_{c}')
+      t = lay.tyres.get('front' if c[1] == 'F' else 'rear')
+      dims = carcheck.wheel_dimensions(s) if s else None
+      if t and dims and abs(dims[0] - 2 * t[0]) > 0.01:
+        r.issues.append(carcheck.Issue(
+          'warning', f'Model tyre is {dims[0] * 1000:.0f} mm across, tyres.ini '
+          f'says {t[0] * 2000:.0f} mm (RADIUS={t[0]:g}); the car will float '
+          'or sink.', s.name))
+    for m in lay.missing:
+      r.issues.append(carcheck.Issue('info', f'Not in data: {m}', ''))
+    order = {'error': 0, 'warning': 1, 'info': 2}
+    r.issues.sort(key=lambda i: order.get(i.level, 3))
 
   def _fill_issues(self):
     self.issues.clear()
