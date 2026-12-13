@@ -1,0 +1,488 @@
+"""Property panels: node, material and texture editors."""
+
+from __future__ import annotations
+
+import numpy as np
+from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6.QtCore import Qt
+
+from .. import kn5, shaders
+from ..viewer import decode_texture
+
+
+def _form():
+  f = QtWidgets.QFormLayout()
+  f.setLabelAlignment(Qt.AlignRight)
+  f.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
+  return f
+
+
+def _title(text):
+  lbl = QtWidgets.QLabel(text)
+  f = lbl.font()
+  f.setPointSizeF(f.pointSizeF() * 1.25)
+  f.setBold(True)
+  lbl.setFont(f)
+  lbl.setWordWrap(True)
+  return lbl
+
+
+def _muted(text=''):
+  lbl = QtWidgets.QLabel(text)
+  lbl.setWordWrap(True)
+  lbl.setStyleSheet('color: palette(placeholder-text);')
+  return lbl
+
+
+def _spin(lo, hi, decimals=3, step=1.0):
+  s = QtWidgets.QDoubleSpinBox()
+  s.setRange(lo, hi)
+  s.setDecimals(decimals)
+  s.setSingleStep(step)
+  s.setKeyboardTracking(False)
+  return s
+
+
+class NodePanel(QtWidgets.QWidget):
+  """Edits a kn5.Node. Emits `changed(kind)` with 'name', 'flags' or
+  'material'; `edit_material(index)` asks to open a material."""
+
+  changed = QtCore.Signal(str)
+  edit_material = QtCore.Signal(int)
+
+  def __init__(self):
+    super().__init__()
+    self.node = None
+    self.model = None
+    self._loading = False
+    lay = QtWidgets.QVBoxLayout(self)
+    self.title = _title('')
+    self.kind = _muted()
+    lay.addWidget(self.title)
+    lay.addWidget(self.kind)
+
+    f = _form()
+    self.name = QtWidgets.QLineEdit()
+    self.name.editingFinished.connect(self._name_changed)
+    self.active = QtWidgets.QCheckBox('Active')
+    self.active.toggled.connect(self._flags_changed)
+    f.addRow('Name', self.name)
+    f.addRow('', self.active)
+    lay.addLayout(f)
+
+    self.mesh_box = QtWidgets.QGroupBox('Mesh')
+    mf = _form()
+    self.cast = QtWidgets.QCheckBox('Cast shadows')
+    self.visible = QtWidgets.QCheckBox('Visible')
+    self.transparent = QtWidgets.QCheckBox('Transparent (sorted, drawn last)')
+    self.renderable = QtWidgets.QCheckBox('Renderable')
+    for cb in (self.cast, self.visible, self.transparent, self.renderable):
+      cb.toggled.connect(self._flags_changed)
+    self.layer = QtWidgets.QSpinBox()
+    self.layer.setRange(0, 1 << 30)
+    self.layer.valueChanged.connect(self._flags_changed)
+    self.lod_in = _spin(0, 1e6, 1, 10)
+    self.lod_out = _spin(0, 1e6, 1, 10)
+    self.lod_in.valueChanged.connect(self._flags_changed)
+    self.lod_out.valueChanged.connect(self._flags_changed)
+    self.lod_in.setToolTip('Distance (m) from which the mesh is drawn.')
+    self.lod_out.setToolTip('Distance (m) after which the mesh is hidden. '
+                            '0 = always drawn.')
+    mat_row = QtWidgets.QHBoxLayout()
+    self.material = QtWidgets.QComboBox()
+    self.material.currentIndexChanged.connect(self._material_changed)
+    self.mat_btn = QtWidgets.QPushButton('Edit')
+    self.mat_btn.clicked.connect(
+      lambda: self.edit_material.emit(self.material.currentIndex()))
+    mat_row.addWidget(self.material, 1)
+    mat_row.addWidget(self.mat_btn)
+    mf.addRow('Material', mat_row)
+    mf.addRow('', self.cast)
+    mf.addRow('', self.visible)
+    mf.addRow('', self.transparent)
+    mf.addRow('', self.renderable)
+    mf.addRow('Layer', self.layer)
+    mf.addRow('LOD in', self.lod_in)
+    mf.addRow('LOD out', self.lod_out)
+    self.mesh_info = _muted()
+    mf.addRow('', self.mesh_info)
+    self.mesh_box.setLayout(mf)
+    lay.addWidget(self.mesh_box)
+
+    self.xform_box = QtWidgets.QGroupBox('Transform')
+    xf = _form()
+    self.position = _muted()
+    self.children_info = _muted()
+    xf.addRow('Position', self.position)
+    xf.addRow('Children', self.children_info)
+    self.xform_box.setLayout(xf)
+    lay.addWidget(self.xform_box)
+    lay.addStretch(1)
+
+  def show_node(self, node, model):
+    self._loading = True
+    self.node = node
+    self.model = model
+    self.title.setText(node.name)
+    kinds = {kn5.NODE: 'Node', kn5.MESH: 'Mesh',
+             kn5.SKINNED_MESH: 'Skinned mesh'}
+    self.kind.setText(kinds.get(node.kind, '?'))
+    self.name.setText(node.name)
+    self.active.setChecked(node.active)
+    self.mesh_box.setVisible(node.is_mesh)
+    self.xform_box.setVisible(node.kind == kn5.NODE)
+    if node.is_mesh:
+      self.material.clear()
+      for i, m in enumerate(model.materials):
+        self.material.addItem(f'{m.name}  ({m.shader})', i)
+      self.material.setCurrentIndex(node.material)
+      self.cast.setChecked(node.cast_shadows)
+      self.visible.setChecked(node.visible)
+      self.transparent.setChecked(node.transparent)
+      self.renderable.setChecked(node.renderable)
+      self.layer.setValue(node.layer)
+      self.lod_in.setValue(node.lod_in)
+      self.lod_out.setValue(node.lod_out)
+      nv = len(node.vertices) if node.vertices is not None else 0
+      nt = len(node.indices) // 3 if node.indices is not None else 0
+      warn = '  ⚠ over the 65535 limit' if nv > kn5.MAX_VERTICES else ''
+      self.mesh_info.setText(f'{nv:,} vertices · {nt:,} triangles{warn}')
+    else:
+      m = node.matrix if node.matrix is not None else np.identity(4)
+      t = m[3, :3]
+      self.position.setText(f'{t[0]:.3f}, {t[1]:.3f}, {t[2]:.3f}')
+      self.children_info.setText(str(len(node.children)))
+    self._loading = False
+
+  def _name_changed(self):
+    if self._loading or not self.node:
+      return
+    new = self.name.text().strip()
+    if new and new != self.node.name:
+      self.node.name = new
+      self.title.setText(new)
+      self.changed.emit('name')
+
+  def _flags_changed(self, *_):
+    if self._loading or not self.node:
+      return
+    n = self.node
+    n.active = self.active.isChecked()
+    if n.is_mesh:
+      n.cast_shadows = self.cast.isChecked()
+      n.visible = self.visible.isChecked()
+      n.transparent = self.transparent.isChecked()
+      n.renderable = self.renderable.isChecked()
+      n.layer = self.layer.value()
+      n.lod_in = self.lod_in.value()
+      n.lod_out = self.lod_out.value()
+    self.changed.emit('flags')
+
+  def _material_changed(self, idx):
+    if self._loading or not self.node or idx < 0:
+      return
+    self.node.material = idx
+    self.changed.emit('material')
+
+
+class MaterialPanel(QtWidgets.QWidget):
+  """Edits a kn5.Material. Emits `changed(kind)`: 'name', 'shader',
+  'render' (blend/alpha/textures) or 'values'."""
+
+  changed = QtCore.Signal(str)
+
+  def __init__(self):
+    super().__init__()
+    self.material = None
+    self.model = None
+    self._loading = False
+    lay = QtWidgets.QVBoxLayout(self)
+    self.title = _title('')
+    self.usage = _muted()
+    lay.addWidget(self.title)
+    lay.addWidget(self.usage)
+
+    f = _form()
+    self.name = QtWidgets.QLineEdit()
+    self.name.editingFinished.connect(self._name_changed)
+    self.shader = QtWidgets.QComboBox()
+    self.shader.setEditable(True)
+    self.shader.addItems(sorted(shaders.PRESETS))
+    self.shader.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+    self.shader.activated.connect(self._shader_changed)
+    self.shader.lineEdit().editingFinished.connect(self._shader_changed)
+    self.shader_hint = _muted()
+    self.blend = QtWidgets.QComboBox()
+    for k, v in kn5.BLEND_NAMES.items():
+      self.blend.addItem(v, k)
+    self.blend.currentIndexChanged.connect(self._render_changed)
+    self.alpha = QtWidgets.QCheckBox('Alpha tested (cut-out)')
+    self.alpha.toggled.connect(self._render_changed)
+    self.depth = QtWidgets.QComboBox()
+    for k, v in kn5.DEPTH_NAMES.items():
+      self.depth.addItem(v, k)
+    self.depth.currentIndexChanged.connect(self._render_changed)
+    f.addRow('Name', self.name)
+    f.addRow('Shader', self.shader)
+    f.addRow('', self.shader_hint)
+    f.addRow('Blending', self.blend)
+    f.addRow('', self.alpha)
+    f.addRow('Depth', self.depth)
+    lay.addLayout(f)
+
+    # Textures
+    tb = QtWidgets.QGroupBox('Textures')
+    tl = QtWidgets.QVBoxLayout(tb)
+    self.samplers = QtWidgets.QTableWidget(0, 2)
+    self.samplers.setHorizontalHeaderLabels(['Slot', 'Texture'])
+    self.samplers.horizontalHeader().setSectionResizeMode(
+      1, QtWidgets.QHeaderView.Stretch)
+    self.samplers.verticalHeader().hide()
+    self.samplers.setMinimumHeight(120)
+    tl.addWidget(self.samplers)
+    row = QtWidgets.QHBoxLayout()
+    add_s = QtWidgets.QPushButton('Add slot')
+    rem_s = QtWidgets.QPushButton('Remove slot')
+    add_s.clicked.connect(self._add_sampler)
+    rem_s.clicked.connect(self._remove_sampler)
+    row.addWidget(add_s)
+    row.addWidget(rem_s)
+    row.addStretch(1)
+    tl.addLayout(row)
+    lay.addWidget(tb)
+
+    # Properties
+    pb = QtWidgets.QGroupBox('Shader properties')
+    pl = QtWidgets.QVBoxLayout(pb)
+    self.props = QtWidgets.QTableWidget(0, 3)
+    self.props.setHorizontalHeaderLabels(['Property', 'Value', 'Colour (C)'])
+    self.props.horizontalHeader().setSectionResizeMode(
+      0, QtWidgets.QHeaderView.Stretch)
+    self.props.verticalHeader().hide()
+    self.props.setMinimumHeight(200)
+    self.props.itemChanged.connect(self._prop_edited)
+    pl.addWidget(self.props)
+    row = QtWidgets.QHBoxLayout()
+    add_p = QtWidgets.QPushButton('Add property')
+    rem_p = QtWidgets.QPushButton('Remove')
+    reset = QtWidgets.QPushButton('Add missing from preset')
+    add_p.clicked.connect(self._add_prop)
+    rem_p.clicked.connect(self._remove_prop)
+    reset.clicked.connect(self._fill_preset)
+    row.addWidget(add_p)
+    row.addWidget(rem_p)
+    row.addStretch(1)
+    row.addWidget(reset)
+    pl.addLayout(row)
+    lay.addWidget(pb, 1)
+
+  # Display
+  def show_material(self, material, model):
+    self._loading = True
+    self.material = material
+    self.model = model
+    idx = model.materials.index(material)
+    users = sum(1 for n, _w, _p in model.meshes() if n.material == idx)
+    self.title.setText(material.name)
+    self.usage.setText(f'Material #{idx} · used by {users} mesh'
+                       f'{"es" if users != 1 else ""}')
+    self.name.setText(material.name)
+    self.shader.setCurrentText(material.shader)
+    self._update_hint()
+    self.blend.setCurrentIndex(max(0, self.blend.findData(material.blend)))
+    self.alpha.setChecked(material.alpha_tested)
+    self.depth.setCurrentIndex(max(0, self.depth.findData(material.depth_mode)))
+    self._fill_samplers()
+    self._fill_props()
+    self._loading = False
+
+  def _update_hint(self):
+    p = shaders.PRESETS.get(self.material.shader)
+    self.shader_hint.setText(p['hint'] if p else
+                             'Custom shader (no preset known).')
+
+  def _fill_samplers(self):
+    m = self.material
+    self.samplers.setRowCount(0)
+    tex_names = [t.name for t in self.model.textures]
+    for s in m.samplers:
+      r = self.samplers.rowCount()
+      self.samplers.insertRow(r)
+      slot = QtWidgets.QComboBox()
+      slot.setEditable(True)
+      slot.addItems(shaders.KNOWN_SAMPLERS)
+      slot.setCurrentText(s.name)
+      slot.currentTextChanged.connect(
+        lambda text, s=s: self._sampler_renamed(s, text))
+      tex = QtWidgets.QComboBox()
+      tex.setEditable(True)
+      tex.addItems(tex_names)
+      tex.setCurrentText(s.texture)
+      if s.texture and s.texture.lower() not in {n.lower() for n in tex_names}:
+        tex.setStyleSheet('color: #e06c5a;')
+        tex.setToolTip('This texture is not in the model.')
+      tex.currentTextChanged.connect(
+        lambda text, s=s: self._sampler_texture(s, text))
+      self.samplers.setCellWidget(r, 0, slot)
+      self.samplers.setCellWidget(r, 1, tex)
+    self.samplers.resizeColumnToContents(0)
+
+  def _fill_props(self):
+    self.props.blockSignals(True)
+    self.props.setRowCount(0)
+    for p in self.material.properties:
+      r = self.props.rowCount()
+      self.props.insertRow(r)
+      name = QtWidgets.QTableWidgetItem(p.name)
+      name.setFlags(name.flags() & ~Qt.ItemIsEditable)
+      hint = shaders.property_hint(p.name)
+      if hint:
+        name.setToolTip(hint)
+      val = QtWidgets.QTableWidgetItem(f'{p.a:g}')
+      col = QtWidgets.QTableWidgetItem(', '.join(f'{x:g}' for x in p.c))
+      col.setToolTip('Value C (3 numbers), used as a colour by ksEmissive.')
+      self.props.setItem(r, 0, name)
+      self.props.setItem(r, 1, val)
+      self.props.setItem(r, 2, col)
+    self.props.blockSignals(False)
+
+  # Edits
+  def _name_changed(self):
+    if self._loading or not self.material:
+      return
+    new = self.name.text().strip()
+    if new and new != self.material.name:
+      self.material.name = new
+      self.title.setText(new)
+      self.changed.emit('name')
+
+  def _shader_changed(self, *_):
+    if self._loading or not self.material:
+      return
+    new = self.shader.currentText().strip()
+    if not new or new == self.material.shader:
+      return
+    shaders.apply_preset(self.material, new)
+    self.show_material(self.material, self.model)
+    self.changed.emit('shader')
+
+  def _render_changed(self, *_):
+    if self._loading or not self.material:
+      return
+    self.material.blend = self.blend.currentData()
+    self.material.alpha_tested = self.alpha.isChecked()
+    self.material.depth_mode = self.depth.currentData()
+    self.changed.emit('render')
+
+  def _sampler_renamed(self, s, text):
+    if self._loading:
+      return
+    s.name = text.strip()
+    self.changed.emit('render')
+
+  def _sampler_texture(self, s, text):
+    if self._loading:
+      return
+    s.texture = text.strip()
+    self.changed.emit('render')
+
+  def _add_sampler(self):
+    used = {s.name for s in self.material.samplers}
+    preset = shaders.PRESETS.get(self.material.shader, {})
+    cands = [n for n in preset.get('samplers', shaders.KNOWN_SAMPLERS)
+             if n not in used] or [n for n in shaders.KNOWN_SAMPLERS
+                                   if n not in used] or ['txCustom']
+    self.material.samplers.append(
+      kn5.Sampler(cands[0], len(self.material.samplers), ''))
+    self.show_material(self.material, self.model)
+    self.changed.emit('render')
+
+  def _remove_sampler(self):
+    r = self.samplers.currentRow()
+    if r < 0:
+      r = self.samplers.rowCount() - 1
+    if 0 <= r < len(self.material.samplers):
+      del self.material.samplers[r]
+      for i, s in enumerate(self.material.samplers):
+        s.slot = i
+      self.show_material(self.material, self.model)
+      self.changed.emit('render')
+
+  def _prop_edited(self, item):
+    if self._loading or not self.material:
+      return
+    p = self.material.properties[item.row()]
+    try:
+      if item.column() == 1:
+        p.a = float(item.text().replace(',', '.'))
+      elif item.column() == 2:
+        vals = [float(x) for x in item.text().replace(';', ',').split(',')]
+        p.c = tuple((vals + [0, 0, 0])[:3])
+    except ValueError:
+      pass
+    self._loading = True
+    self._fill_props()
+    self._loading = False
+    self.changed.emit('values')
+
+  def _add_prop(self):
+    names = sorted({n for pr in shaders.PRESETS.values()
+                    for n, _d, _h in pr['properties']}
+                   - {p.name for p in self.material.properties})
+    name, ok = QtWidgets.QInputDialog.getItem(
+      self, 'Add property', 'Property name:', names, 0, True)
+    if ok and name.strip():
+      self.material.set_prop(name.strip(), 0.0)
+      self.show_material(self.material, self.model)
+      self.changed.emit('values')
+
+  def _remove_prop(self):
+    r = self.props.currentRow()
+    if 0 <= r < len(self.material.properties):
+      del self.material.properties[r]
+      self.show_material(self.material, self.model)
+      self.changed.emit('values')
+
+  def _fill_preset(self):
+    shaders.apply_preset(self.material, self.material.shader)
+    self.show_material(self.material, self.model)
+    self.changed.emit('values')
+
+
+class TexturePanel(QtWidgets.QWidget):
+  def __init__(self):
+    super().__init__()
+    lay = QtWidgets.QVBoxLayout(self)
+    self.title = _title('')
+    self.info = _muted()
+    self.image = QtWidgets.QLabel()
+    self.image.setAlignment(Qt.AlignCenter)
+    self.image.setMinimumHeight(200)
+    self.users = _muted()
+    lay.addWidget(self.title)
+    lay.addWidget(self.info)
+    lay.addWidget(self.image)
+    lay.addWidget(self.users)
+    lay.addStretch(1)
+
+  def show_texture(self, tex, model):
+    self.title.setText(tex.name)
+    res = decode_texture(tex.data)
+    fmt = tex.data[:4]
+    kind = 'DDS' if fmt == b'DDS ' else 'PNG' if fmt[1:4] == b'PNG' else \
+      'JPEG' if fmt[:2] == b'\xff\xd8' else 'other'
+    size = len(tex.data) / 1024
+    if res:
+      w, h, rgba = res
+      img = QtGui.QImage(rgba, w, h, 4 * w, QtGui.QImage.Format_RGBA8888).copy()
+      pix = QtGui.QPixmap.fromImage(img).scaled(
+        320, 320, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+      self.image.setPixmap(pix)
+      self.info.setText(f'{kind} · {w}×{h} (preview) · {size:,.0f} KB')
+    else:
+      self.image.setPixmap(QtGui.QPixmap())
+      self.image.setText('No preview (unsupported format)')
+      self.info.setText(f'{kind} · {size:,.0f} KB')
+    users = [m.name for m in model.materials
+             if any(s.texture.lower() == tex.name.lower() for s in m.samplers)]
+    self.users.setText('Used by: ' + (', '.join(users) if users else 'nothing'))

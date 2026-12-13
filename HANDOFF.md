@@ -20,7 +20,13 @@ acsdk/
   convert.py   Scene -> KN5 (materials, textures, nodes, tangents, 65535 split)
   shaders.py   AC shader presets (samplers, properties, defaults, hints)
   project.py   Per-model settings saved as <file>.fbx.acsdk.json
-  (planned) validate.py, __main__.py (CLI), ui/ (editor window), viewer.py
+  viewer.py    OpenGL viewport (from acmm-gui's kn5_viewer.py) building from
+               an in-memory KN5, with selection highlight
+  ui/editor.py Main window: docks Scene / Materials / Textures / Properties /
+               Issues, File actions, import dialog, dark theme
+  ui/panels.py NodePanel, MaterialPanel, TexturePanel
+  (planned, Codex) validate.py, __main__.py (CLI)
+ac_sdk_editor.py   launcher (also: python -m acsdk.ui [file])
 tests/         (planned) pytest suite
 ```
 
@@ -29,13 +35,13 @@ tests/         (planned) pytest suite
 | Part | State |
 |---|---|
 | `kn5.py` | Done. Reads/writes versions 5 and 6, meshes, skinned meshes, all flags. Round trip is byte-identical on test files. |
-| `fbx.py` | Works on 22/23 assimp sample files (one is a corrupted test file, gives a clean error). Hierarchy, Lcl/pre/post rotation, pivots, geometric transforms, rotation order, axis + unit conversion, normals/UV mapping modes, multi-material, embedded textures (binary and base64 chunks). **Transforms are NOT yet verified against a reference** — see CODEX_TASK.md. |
+| `fbx.py` | Works on 22/23 assimp sample files (one is a corrupted test file, gives a clean error). Hierarchy, Lcl/pre/post rotation, pivots, geometric transforms, rotation order, axis + unit conversion, normals/UV mapping modes, multi-material, embedded textures (binary and base64 chunks). Visual check: spider.fbx renders correctly in the editor; still **not verified numerically against a reference** — see CODEX_TASK.md. |
 | `convert.py` | Done (first version). One KN5 NODE per FBX model (with its local matrix), mesh children named `NAME` or `NAME_SUB<i>` per material (ksEditor convention), split above 65535 vertices, tangents computed, bounding spheres. Writes KN5 version 5. |
 | `shaders.py` | Done. Default values are reasonable starting points, not taken from the game. |
 | `project.py` | Done. Round trip tested (extract -> apply reproduces identical KN5). |
 | Validation | Not started (CODEX_TASK.md). |
 | CLI | Not started (CODEX_TASK.md). |
-| Editor UI | Not started — planned by Claude next (see "UI plan"). |
+| Editor UI | First version done and tested headless (open KN5, import FBX with axis/unit options, edit node flags/LOD/material, edit material shader/blend/alpha/depth/properties/texture slots, add/replace/export/remove textures, issues panel, save settings, re-import keeping settings, export KN5, save KN5 in place with .bak). |
 
 ## Conventions (important)
 
@@ -63,14 +69,13 @@ moppius/blender-assetto-corsa-tools (Python writer).
 - KN5: no real game files in the repo (copyright). Use your own AC install,
   or generate small ones with `kn5.write`.
 
-## UI plan (next, Claude)
+## UI: next steps
 
-`acsdk/ui/`: main window with scene tree (nodes/meshes), node panel
-(flags, LOD, layer, material), material panel (shader preset combo, blend,
-alpha test, depth mode, property table with hints, sampler->texture combos),
-textures tab (add/replace/export, preview), 3D viewport (reuse
-`kn5_viewer.py` from BloodyPlay/acmm-gui), validation log, File menu:
-Open FBX / Open KN5 / Re-import / Save settings / Export KN5.
+- Undo/redo (QUndoStack around panel edits).
+- Click-to-select in the viewport (colour-id picking pass).
+- Car skin preview (load textures from a skins/ folder like kn5_viewer).
+- Texture conversion to DDS with mipmaps on add/export.
+- Recent files menu; batch export.
 
 ## Known issues / TODO
 
@@ -85,3 +90,6 @@ Open FBX / Open KN5 / Re-import / Save settings / Export KN5.
 
 - 2026-12-13 (Claude): kn5.py, fbx.py, convert.py, shaders.py, project.py;
   smoke-tested FBX -> KN5 -> viewer on assimp samples.
+- 2026-12-13 (Claude): editor UI (viewer.py, ui/). Codex was given
+  CODEX_TASK.md (validation, CLI, tests, FBX transform verification) on
+  branch `codex/validation-cli-tests`.

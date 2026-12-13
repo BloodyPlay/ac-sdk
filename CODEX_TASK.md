@@ -1,6 +1,8 @@
 # Task for Codex: verify FBX import, add validation, CLI and tests
 
-Read `HANDOFF.md` first. Claude is working on the editor UI (`acsdk/ui/`)
+Read `HANDOFF.md` first. The editor UI already uses `acsdk.validate` when
+it exists (`acsdk/ui/editor.py: run_validation`), falling back to
+`basic_issues` otherwise — keep the `validate(model)` signature. Claude is working on the editor UI (`acsdk/ui/`)
 at the same time, so **only touch the files listed below** to avoid
 conflicts.
 
@@ -41,7 +43,8 @@ Checks:
 - error: mesh over 65535 vertices; mesh index out of range; material index
   out of range; sampler references a texture not in `model.textures`.
 - warning: texture is not DDS; texture larger than 4096; duplicate node
-  names; non-ASCII node/material/texture names; mesh without triangles;
+  names (count NODEs and meshes separately: a NODE and its mesh child
+  sharing one name is the normal ksEditor layout); non-ASCII node/material/texture names; mesh without triangles;
   material without `txDiffuse`; shader not in `shaders.PRESETS`.
 - profile `car`: warn when `WHEEL_LF`, `WHEEL_RF`, `WHEEL_LR`, `WHEEL_RR`
   nodes are missing.

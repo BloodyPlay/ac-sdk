@@ -2,7 +2,11 @@
 
 A modern, open-source editor for Assetto Corsa models: import FBX, set up materials and nodes, and export `.kn5` files the game loads. It can also open and edit existing `.kn5` files. Think of it as a replacement for the old ksEditor from the official SDK.
 
-**Status: early development.** The core library works (KN5 read/write, FBX import, FBX → KN5 conversion); the editor UI is in progress. See [HANDOFF.md](HANDOFF.md) for the current state.
+**Status: early development.** See [HANDOFF.md](HANDOFF.md) for the current state.
+
+![Material editor](docs/editor-material.png)
+
+![FBX import](docs/editor-fbx.png)
 
 ## Requirements
 
@@ -11,6 +15,20 @@ Python 3.11 or newer.
 ```sh
 pip install -r requirements.txt
 ```
+
+## Running the editor
+
+```sh
+python ac_sdk_editor.py            # or: python -m acsdk.ui
+python ac_sdk_editor.py car.fbx    # open a file directly
+```
+
+- **Import FBX** (Ctrl+I): choose the up axis and units, or keep the file's own settings.
+- Edit nodes (visibility, shadows, transparency, LOD, layer, material) and materials (shader preset, blending, alpha test, depth, properties, texture slots).
+- **Save** (Ctrl+S) stores your settings next to the FBX (`model.fbx.acsdk.json`). **Re-import** (Ctrl+R) reloads an updated FBX and keeps them.
+- **Export KN5** (Ctrl+E) writes the model for the game. The Issues panel lists problems first.
+- **Open KN5** (Ctrl+O) edits an existing model; Save writes it in place and keeps the original as `.bak`.
+- Viewport: drag to rotate, right/middle drag to pan, wheel to zoom, double-click to focus, F to frame.
 
 ## Using the library
 
