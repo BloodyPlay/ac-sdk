@@ -93,3 +93,6 @@ moppius/blender-assetto-corsa-tools (Python writer).
 - 2026-12-13 (Claude): editor UI (viewer.py, ui/). Codex was given
   CODEX_TASK.md (validation, CLI, tests, FBX transform verification) on
   branch `codex/validation-cli-tests`.
+- 2026-12-13 (Codex): Added validation, CLI and tests. World bounds matched
+  ufbx on all 23 readable Assimp samples (no importer changes needed).
+  Set ASSIMP_FBX_DIR to assimp/test/models/FBX for the four reference tests.

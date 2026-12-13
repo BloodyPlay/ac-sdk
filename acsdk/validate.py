@@ -1,0 +1,95 @@
+"""Checks shared by the editor and command line."""
+
+from dataclasses import dataclass
+from io import BytesIO
+import struct
+from typing import Literal
+
+from PIL import Image
+
+from . import kn5, shaders
+
+
+@dataclass(frozen=True)
+class Issue:
+  level: Literal['error', 'warning', 'info']
+  message: str
+  target: str
+
+
+_REQUIRED = {
+  'generic': (),
+  'car': ('WHEEL_LF', 'WHEEL_RF', 'WHEEL_LR', 'WHEEL_RR'),
+  'track': ('AC_START_0', 'AC_PIT_0', 'AC_TIME_0_L', 'AC_TIME_0_R'),
+}
+
+
+def _oversized(data):
+  # Read DDS dimensions even for compression formats Pillow cannot decode.
+  if data.startswith(b'DDS ') and len(data) >= 20:
+    return max(struct.unpack_from('<II', data, 12)) > 4096
+  try:
+    with Image.open(BytesIO(data)) as image:
+      return max(image.size) > 4096
+  except Image.DecompressionBombError:
+    return True
+  except (OSError, ValueError, SyntaxError, NotImplementedError):
+    return False
+
+
+def validate(model: kn5.KN5, profile: str = 'generic') -> list[Issue]:
+  if profile not in _REQUIRED:
+    raise ValueError(f'Unknown profile {profile!r}')
+  issues = []
+
+  def check_name(kind, name):
+    if not name.isascii():
+      issues.append(Issue('warning', f'Non-ASCII {kind} name', name))
+
+  for tex in model.textures:
+    check_name('texture', tex.name)
+    if not tex.name.lower().endswith('.dds') or not tex.data.startswith(b'DDS '):
+      issues.append(Issue('warning', 'Texture is not DDS', tex.name))
+    if _oversized(tex.data):
+      issues.append(Issue('warning', 'Texture exceeds 4096 pixels', tex.name))
+
+  for mat in model.materials:
+    check_name('material', mat.name)
+    if mat.shader not in shaders.PRESETS:
+      issues.append(Issue('warning', f'Unknown shader {mat.shader}', mat.name))
+    if not mat.texture('txDiffuse'):
+      issues.append(Issue('warning', 'Missing txDiffuse', mat.name))
+    for sampler in mat.samplers:
+      if sampler.texture and model.texture(sampler.texture) is None:
+        issues.append(Issue('error', f'{sampler.name} references missing texture '
+                            f'{sampler.texture}', mat.name))
+
+  names = set()
+  surfaces = []
+  for node, _, path in model.root.walk() if model.root else ():
+    check_name('node', node.name)
+    if node.name in names:
+      issues.append(Issue('warning', 'Duplicate node name', path))
+    names.add(node.name)
+    if not node.is_mesh:
+      continue
+    if node.name[:1].isdigit():
+      surfaces.append(node.name)
+    count = len(node.vertices) if node.vertices is not None else 0
+    if count > kn5.MAX_VERTICES:
+      issues.append(Issue('error', f'Mesh exceeds {kn5.MAX_VERTICES} vertices', path))
+    indices = node.indices
+    if indices is None or indices.size < 3:
+      issues.append(Issue('warning', 'Mesh has no triangles', path))
+    if indices is not None and indices.size and (indices.min() < 0 or indices.max() >= count):
+      issues.append(Issue('error', 'Vertex index out of range', path))
+    if not 0 <= node.material < len(model.materials):
+      issues.append(Issue('error', 'Material index out of range', path))
+
+  for name in _REQUIRED[profile]:
+    if name not in names:
+      issues.append(Issue('warning', f'Missing node {name}', name))
+  if profile == 'track':
+    listing = ', '.join(surfaces) or 'none'
+    issues.append(Issue('info', f'Physical surface meshes: {listing}', 'track'))
+  return issues
