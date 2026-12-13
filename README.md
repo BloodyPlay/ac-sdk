@@ -4,6 +4,8 @@ A modern, open-source editor for Assetto Corsa models: import FBX, set up materi
 
 **Status: early development.** See [HANDOFF.md](HANDOFF.md) for the current state.
 
+![Real car with ksEditor settings](docs/preview-real-car.png)
+
 ![Preview](docs/preview.png)
 
 ![Material editor](docs/editor-material.png)
@@ -29,7 +31,8 @@ python ac_sdk_editor.py            # or: python -m acsdk.ui
 python ac_sdk_editor.py car.fbx    # open a file directly
 ```
 
-- **Import FBX** (Ctrl+I): choose the up axis and units, or keep the file's own settings.
+- **Import FBX** (Ctrl+I): choose the up axis and units, or keep the file's own settings. If ksEditor's `<model>.fbx.ini` is next to the FBX, its materials, node settings and textures (from `texture/`) are applied, so the model looks like the KN5 ksEditor would export.
+- **Skin** selector in the toolbar: textures from `skins/<name>` replace the model's ones by file name, as in the game.
 - Edit nodes (visibility, shadows, transparency, LOD, layer, material) and materials (shader preset, blending, alpha test, depth, properties, texture slots).
 - **Save** (Ctrl+S) stores your settings next to the FBX (`model.fbx.acsdk.json`). **Re-import** (Ctrl+R) reloads an updated FBX and keeps them.
 - **Export KN5** (Ctrl+E) writes the model for the game. The Issues panel lists problems first.

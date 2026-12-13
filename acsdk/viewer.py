@@ -84,13 +84,29 @@ def _decode_cached(tex):
   return _TEX_CACHE[key]
 
 
-def build_from_model(model, mesh_offsets=None, ghosts=None) -> Scene:
+def _decode_file_cached(path):
+  import os
+  try:
+    st = os.stat(path)
+  except OSError:
+    return None
+  key = ('file', path, st.st_mtime_ns, st.st_size)
+  if key not in _TEX_CACHE:
+    with open(path, 'rb') as fp:
+      _TEX_CACHE[key] = decode_texture(fp.read())
+  return _TEX_CACHE[key]
+
+
+def build_from_model(model, mesh_offsets=None, ghosts=None,
+                     skin_dir=None) -> Scene:
   """Builds a renderable scene from an in-memory kn5.KN5 model.
 
   `scene.mesh_nodes[i]` is the kn5.Node drawn as mesh index i.
   `mesh_offsets` maps id(mesh node) to a world offset (used to show the
   wheels where the car's physics data puts them). `ghosts` is a list of
-  (positions, normals, indices) drawn as translucent overlays.
+  (positions, normals, indices) drawn as translucent overlays. `skin_dir`
+  is a skins/<name> folder whose files replace textures of the same name,
+  as in the game.
   """
   mesh_offsets = mesh_offsets or {}
   scene = Scene()
@@ -165,17 +181,28 @@ def build_from_model(model, mesh_offsets=None, ghosts=None) -> Scene:
   if not np.all(np.isfinite(lo)):
     lo, hi = np.zeros(3), np.ones(3)
   scene.bounds = (lo, hi)
-  decode_textures(scene, model)
+  decode_textures(scene, model, skin_dir)
   scene.stats = {'meshes': len(meshes), 'vertices': n_verts,
                  'triangles': n_tris, 'materials': len(model.materials),
                  'textures': len(model.textures)}
   return scene
 
 
-def decode_textures(scene, model):
+def _skin_files(skin_dir):
+  import os
+  out = {}
+  if skin_dir and os.path.isdir(skin_dir):
+    for f in os.listdir(skin_dir):
+      out[f.lower()] = os.path.join(skin_dir, f)
+  return out
+
+
+def decode_textures(scene, model, skin_dir=None):
   """Decodes the textures the preview uses; unknown names map to the
-  missing-texture checker."""
+  missing-texture checker. Files in `skin_dir` override by name."""
   scene.decoded = {MISSING: missing_texture()}
+  skin = _skin_files(skin_dir)
+  scene.skin_overrides = []
   for b in scene.batches:
     if b.material is None:
       continue
@@ -184,6 +211,13 @@ def decode_textures(scene, model):
         continue
       if s.texture in scene.decoded:
         continue
+      sp = skin.get(s.texture.lower())
+      if sp:
+        res = _decode_file_cached(sp)
+        if res:
+          scene.decoded[s.texture] = res
+          scene.skin_overrides.append(s.texture)
+          continue
       t = model.texture(s.texture)
       scene.decoded[s.texture] = _decode_cached(t) if t else None
 
@@ -308,8 +342,10 @@ void main() {
   float ndl = max(dot(n, l), 0.0);
   float sh = shadowAt(n);
   vec3 sunCol = vec3(1.0, 0.95, 0.88) * 3.0;
-  vec3 ambCol = mix(vec3(0.42, 0.40, 0.37), vec3(0.62, 0.72, 0.92),
-                    0.5 + 0.5 * n.y) * 1.5;
+  // AC's ambient light is weak next to the sun: a material lit only by
+  // ksAmbient (ksDiffuse = 0) looks dark in the game.
+  vec3 ambCol = mix(vec3(0.30, 0.29, 0.27), vec3(0.45, 0.52, 0.66),
+                    0.5 + 0.5 * n.y) * 0.55;
   if (uGround) {
     vec2 g = vPos.xz / max(uGroundSize * 0.02, 0.5);
     vec2 f = abs(fract(g) - 0.5);

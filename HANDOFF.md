@@ -40,6 +40,8 @@ acsdk/
   ui/car_window.py   Car structure window (top view, slots, fixes)
   ui/data_window.py  Car data window (INI form with comment hints, LUT graph)
   ui/save_car.py     Save car mod dialog
+  kseditor.py  Reads ksEditor's <model>.fbx.ini (materials, node flags) and
+               loads its textures from texture/ next to the FBX
   validate.py  Model checks (Codex)
   __main__.py  CLI: convert / info / validate (Codex)
 tests/       pytest suite, 33 tests; set ASSIMP_FBX_DIR for FBX reference tests
@@ -129,3 +131,10 @@ moppius/blender-assetto-corsa-tools (Python writer).
   ghost tyres from tyres.ini, QFileSystemWatcher on data/ (any editor's save
   updates the SDK), model-vs-data comparison in Car structure. Not modelled:
   suspension sag/ROD_LENGTH, camber/toe, GRAPHICS_PITCH_ROTATION.
+- 2026-12-13 (Claude): FBX import applies ksEditor's .fbx.ini when present
+  (tested on a real 1.2M-triangle car: 81 materials, KN5 133 MB vs 135 MB
+  from ksEditor). Skin selector (textures from skins/<name> by file name).
+  Ambient light lowered to match AC (ksAmbient-only materials look dark).
+  Physics wheel placement checked on the same car: within 5-10 mm on Z;
+  Y differs 1-4 cm (no suspension sag / ROD_LENGTH / pitch yet).
+  Not done: CSP ext_config.ini material overrides.

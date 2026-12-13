@@ -118,6 +118,15 @@ class ImportDialog(QtWidgets.QDialog):
     lay.addWidget(bb)
 
 
+def _ks_merge_report(report, ks):
+  """After ksEditor settings are applied, the FBX's own missing textures
+  no longer matter; keep objects without material and ksEditor's missing
+  textures."""
+  return {'no_material': report.get('no_material', []),
+          'missing_textures': dict(ks.get('missing', {})),
+          'placeholders': list(ks.get('missing', {}))}
+
+
 def apply_dark_theme(app):
   app.setStyle('Fusion')
   p = QtGui.QPalette()
@@ -273,12 +282,41 @@ class Editor(QtWidgets.QMainWindow):
     tb = self.addToolBar('Main')
     tb.setObjectName('main_toolbar')
     tb.setMovable(False)
+    self._main_tb = tb
     for a in (self.a_open_fbx, self.a_open_kn5, self.a_reimport, None,
               self.a_save, self.a_export, None, self.a_car, self.a_data, None,
               self.a_fit, self.a_tex,
               self.a_lit, self.a_shadows, self.a_ground, self.a_sky,
               self.a_wire):
       tb.addSeparator() if a is None else tb.addAction(a)
+    tb.addSeparator()
+    tb.addWidget(QtWidgets.QLabel(' Skin: '))
+    self.skin_box = QtWidgets.QComboBox()
+    self.skin_box.setMinimumContentsLength(16)
+    self.skin_box.setToolTip('Textures from skins/<name> replace the model\'s '
+                             'textures of the same name, as in the game')
+    self.skin_box.currentIndexChanged.connect(lambda *_: self._rebuild_view())
+    tb.addWidget(self.skin_box)
+
+  def _fill_skins(self):
+    self.skin_box.blockSignals(True)
+    current = self.skin_box.currentText()
+    self.skin_box.clear()
+    self.skin_box.addItem('(none)', None)
+    if self.car is not None:
+      skins = os.path.join(self.car.work_dir, 'skins')
+      try:
+        names = sorted(n for n in os.listdir(skins)
+                       if os.path.isdir(os.path.join(skins, n)))
+      except OSError:
+        names = []
+      for n in names:
+        self.skin_box.addItem(n, os.path.join(skins, n))
+      i = self.skin_box.findText(current)
+      self.skin_box.setCurrentIndex(i if i >= 0 else
+                                    (1 if self.skin_box.count() > 1 else 0))
+    self.skin_box.setEnabled(self.skin_box.count() > 1)
+    self.skin_box.blockSignals(False)
 
   def _dock(self, title, widget, area, name):
     d = QtWidgets.QDockWidget(title, self)
@@ -511,12 +549,20 @@ class Editor(QtWidgets.QMainWindow):
     self.settings.setValue('last_dir', os.path.dirname(path))
 
     def job():
+      from .. import kseditor
       scene = fbx.load(path, force_up=up, scale_override=scale)
       model, notes = convert.scene_to_kn5(scene)
+      ks = kseditor.ini_path(path)
+      ks_lines = []
+      if ks:
+        # Materials and node settings made in ksEditor for this FBX
+        rep_ = kseditor.apply(model, ks, path)
+        ks_lines = kseditor.report_lines(rep_, ks)
+        model.import_report = _ks_merge_report(model.import_report, rep_)
       imported = {t.name for t in model.textures}
       if saved:
         project.apply(model, saved)
-      return model, notes + scene.warnings, imported, saved
+      return model, ks_lines + notes + scene.warnings, imported, saved
 
     def done(res):
       model, notes, imported, saved_ = res
@@ -637,6 +683,7 @@ class Editor(QtWidgets.QMainWindow):
     self.props.setCurrentWidget(self.props_empty)
     self.issues.clear()
     self._compute_physics()
+    self._fill_skins()
     self._rebuild_view(keep_camera=keep_camera)
     self._refresh_issues()
     self._update_actions()
@@ -724,6 +771,7 @@ class Editor(QtWidgets.QMainWindow):
       self._save_fbx_settings()
     self._set_dirty(False)
     self._update_car_label()
+    self._fill_skins()
     self._physics_changed()
     self.statusBar().showMessage(f'Car saved: {path}', 10000)
     if self.data_window is not None and self.data_window.isVisible():
@@ -1170,7 +1218,8 @@ class Editor(QtWidgets.QMainWindow):
           self.model, carcheck.analyze(self.model), self.layout)
       ghosts = carphysics.ghost_tyres(self.layout)
     try:
-      scene = viewer.build_from_model(self.model, offsets, ghosts)
+      scene = viewer.build_from_model(self.model, offsets, ghosts,
+                                      self.skin_box.currentData())
     except Exception as exc:
       self._error('Viewport', f'{exc}\n\n{traceback.format_exc()}')
       return
