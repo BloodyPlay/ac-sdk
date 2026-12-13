@@ -37,6 +37,11 @@ acsdk/
                the editor polls data/ (mtime+size, 400 ms) and rebuilds on every save;
                QFileSystemWatcher was dropped: on Windows it stops after
                editors replace files a few times
+  carbase.py   Car base builder: donor data/ or data.acd → fitted data/ for
+               the model (WB/track/tyres/GRAPHICS_OFFSET/rear BASEY, lods,
+               drops donor-mesh entries), box collider.kn5, shadows,
+               ui_car.json fix; check_folder() = what the game needs
+  acdfile.py   data.acd reader/writer (vendored from acmm, GPL-2.0, P. Kosarev)
   ui/car_window.py   Car structure window (top view, slots, fixes)
   ui/data_window.py  Car data window (INI form with comment hints, LUT graph)
   ui/save_car.py     Save car mod dialog
@@ -44,7 +49,7 @@ acsdk/
                loads its textures from texture/ next to the FBX
   validate.py  Model checks (Codex)
   __main__.py  CLI: convert / info / validate (Codex)
-tests/       pytest suite, 33 tests; set ASSIMP_FBX_DIR for FBX reference tests
+tests/       pytest suite, 52 tests; set ASSIMP_FBX_DIR for FBX reference tests
 ac_sdk_editor.py   launcher (also: python -m acsdk.ui [file])
 tests/         (planned) pytest suite
 ```
@@ -146,3 +151,10 @@ moppius/blender-assetto-corsa-tools (Python writer).
   angle = -pitch) and made spring sag default. On the real test car with the
   offset tuned in Content Manager ("Align using data") the wheel heights now
   match within 2 mm (was 20 cm off: the car looked sunk in the SDK).
+- 2026-12-14 (Claude): user's game crashed (Car::Car) on a car saved by the
+  SDK without physics (data/ had only CM's car.ini/tyres.ini) + CSP json
+  error from ui_car.json "year": null. Added carbase.py (Car › Build car
+  base, Ctrl+B; also the donor option in Save car mod as, now accepts
+  data.acd), health check on open/save, default year is now a number.
+  Verified on the real test car with a VDC BMW E92 data.acd as donor:
+  physics wheels match the model's to 0.1 mm. Materials (CSP) postponed.

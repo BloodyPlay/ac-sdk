@@ -55,10 +55,11 @@ class SaveCarDialog(QtWidgets.QDialog):
     form.addRow('Name in game', self.name)
     form.addRow('Brand', self.brand)
 
-    self.use_donor = QtWidgets.QCheckBox('Copy physics (data folder), collider '
-                                         'and shadows from another car')
+    self.use_donor = QtWidgets.QCheckBox('Build the car base (physics, '
+                                         'collider, shadows) from another car, '
+                                         'fitted to this model')
     self.donor = QtWidgets.QLineEdit(settings.value('last_donor', ''))
-    self.donor.setPlaceholderText('Car folder with an unpacked data/ folder')
+    self.donor.setPlaceholderText('Any car folder (data/ or data.acd)')
     b_donor = QtWidgets.QPushButton('Browse…')
     b_donor.clicked.connect(self._pick_donor)
     drow = QtWidgets.QHBoxLayout()
@@ -111,9 +112,9 @@ class SaveCarDialog(QtWidgets.QDialog):
       notes.append('A new car folder is created with data, ui, skins, '
                    'texture, animations, extension and sfx folders.')
     if not self.use_donor.isChecked() and not exists:
-      notes.append('Without physics data the car shows in the showroom but '
-                   'cannot be driven; tick "Copy physics" or add data later '
-                   '(Car › Car data).')
+      notes.append('⚠ Without a base the game crashes when loading the car '
+                   '(no physics). Tick "Build the car base" and pick any car, '
+                   'e.g. a Kunos one.')
     self.note.setText('\n'.join(notes))
 
   def _pick_ac(self):
@@ -140,11 +141,13 @@ class SaveCarDialog(QtWidgets.QDialog):
   def _accept(self):
     if self.use_donor.isChecked():
       d = self.donor.text().strip()
-      if not os.path.isdir(os.path.join(d, 'data')):
+      has_acd = os.path.isdir(d) and any(
+        f.lower().startswith('data') and f.lower().endswith('.acd')
+        for f in os.listdir(d))
+      if not (os.path.isdir(os.path.join(d, 'data')) or has_acd):
         QtWidgets.QMessageBox.warning(
-          self, 'Donor car', 'The donor car needs an unpacked data folder. '
-          'data.acd is tied to its folder name and cannot be reused; unpack '
-          'it first (Content Manager: car › Unpack data).')
+          self, 'Donor car', 'Pick a car folder with a data folder or a '
+          'data.acd file.')
         return
       self.settings.setValue('last_donor', d)
     if carfolder.is_ac_dir(self.ac.text().strip()):

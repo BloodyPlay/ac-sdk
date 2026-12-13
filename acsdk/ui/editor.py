@@ -251,6 +251,10 @@ class Editor(QtWidgets.QMainWindow):
     self.a_open_car = self._act('Open car folder…', self.open_car_dialog,
                                 'Ctrl+Shift+O', 'Open a car mod from the game')
     self.a_show_car = self._act('Show car folder', self._show_car_folder)
+    self.a_base = self._act('Build car base from another car…',
+                            self.build_car_base, 'Ctrl+B',
+                            'Physics from any car (data/ or data.acd), '
+                            'fitted to this model')
     self.a_align = self._act('Align wheels to physics data',
                              self._toggle_align, None,
                              'Show the wheels where the game puts them '
@@ -277,7 +281,8 @@ class Editor(QtWidgets.QMainWindow):
       self.m_view.addAction(a)
     self.m_view.addSeparator()
     m_car = mb.addMenu('&Car')
-    for a in (self.a_car, self.a_data, None, self.a_align, self.a_sag,
+    for a in (self.a_car, self.a_data, self.a_base, None, self.a_align,
+              self.a_sag,
               self.a_ghosts,
               None, self.a_save_car, self.a_open_car, self.a_show_car):
       m_car.addSeparator() if a is None else m_car.addAction(a)
@@ -450,7 +455,7 @@ class Editor(QtWidgets.QMainWindow):
     for a in (self.a_save, self.a_export, self.a_fit, self.a_shot,
               self.a_car):
       a.setEnabled(has)
-    for a in (self.a_data, self.a_save_car, self.a_show_car):
+    for a in (self.a_data, self.a_save_car, self.a_show_car, self.a_base):
       a.setEnabled(has and self.car is not None)
     for a in (self.a_align, self.a_ghosts, self.a_sag):
       a.setEnabled(has and self.layout is not None)
@@ -693,6 +698,7 @@ class Editor(QtWidgets.QMainWindow):
     self._update_actions()
     self._refresh_car_window()
     self._update_car_label()
+    self._check_car_health()
     if self.data_window is not None and self.data_window.isVisible() and \
         self.car is not None:
       self.data_window.set_folder(self.car.data_dir, self.car.car_id)
@@ -758,13 +764,12 @@ class Editor(QtWidgets.QMainWindow):
     try:
       if not self.car.saved:
         self._fill_ui_car(o)
-        if o['donor']:
-          copied = carfolder.copy_donor(o['donor'], self.car.work_dir)
-          self._log('info', f'Copied {len(copied)} file(s) from the donor car',
-                    '')
       path = self.car.save_to(o['dest'], self.model, o['model_file'])
+      base = None
       if o['donor']:
-        carfolder.copy_donor(o['donor'], self.car.work_dir)
+        from .. import carbase
+        base = carbase.build_base(self.model, self.car.work_dir, o['donor'],
+                                  self.car.model_file, o['name'] or None)
       self._write_preview()
     except Exception as exc:
       QtWidgets.QApplication.restoreOverrideCursor()
@@ -778,9 +783,90 @@ class Editor(QtWidgets.QMainWindow):
     self._fill_skins()
     self._physics_changed()
     self.statusBar().showMessage(f'Car saved: {path}', 10000)
+    if base is not None:
+      self._show_base_report(base)
+    self._check_car_health(ask=True)
     if self.data_window is not None and self.data_window.isVisible():
       self.data_window.set_folder(self.car.data_dir, self.car.car_id)
     return True
+
+  def build_car_base(self):
+    if self.model is None or self.car is None:
+      return
+    from .. import carbase
+    start = self.settings.value('ac_dir') or carfolder.find_ac_dir() or ''
+    start = carfolder.cars_dir(start) if carfolder.is_ac_dir(start) else ''
+    donor = QtWidgets.QFileDialog.getExistingDirectory(
+      self, 'Base car (any car: its physics is fitted to this model)', start)
+    if not donor:
+      return
+    r = QtWidgets.QMessageBox.question(
+      self, 'Build car base',
+      f'Rebuild the physics of {self.car.car_id} from '
+      f'{os.path.basename(donor)} and fit it to this model?\n\nThe current '
+      'data folder is kept as data_backup_<date>.')
+    if r != QtWidgets.QMessageBox.Yes:
+      return
+    QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
+    try:
+      if self.car.saved:
+        self.car.write_model(self.model)
+      rep = carbase.build_base(self.model, self.car.work_dir, donor,
+                               self.car.model_file)
+    except carbase.BaseError as exc:
+      QtWidgets.QApplication.restoreOverrideCursor()
+      QtWidgets.QMessageBox.warning(self, 'Build car base', str(exc))
+      return
+    except Exception as exc:
+      QtWidgets.QApplication.restoreOverrideCursor()
+      self._error('Build car base', f'{exc}\n\n{traceback.format_exc()}')
+      return
+    QtWidgets.QApplication.restoreOverrideCursor()
+    self._physics_changed()
+    if self.data_window is not None and self.data_window.isVisible():
+      self.data_window.set_folder(self.car.data_dir, self.car.car_id)
+    self._show_base_report(rep)
+    self._check_car_health()
+
+  def _show_base_report(self, rep):
+    lines = [f'Source: {rep["source"]}'] + rep['notes']
+    if rep['copied']:
+      lines.append('Files: ' + ', '.join(rep['copied']))
+    if rep['backup']:
+      lines.append(f'Old data kept in {os.path.basename(rep["backup"])}')
+    for line in rep['notes']:
+      self.import_notes.append(('info', line, ''))
+    box = QtWidgets.QMessageBox(self)
+    box.setIcon(QtWidgets.QMessageBox.Information)
+    box.setWindowTitle('Car base built')
+    box.setText('The car base was rebuilt and fitted to the model. Physics '
+                '(engine, gearbox, tyres, mass) comes from the base car; '
+                'tune it in Car › Car data.')
+    box.setDetailedText('\n'.join(lines))
+    box.exec()
+
+  def _check_car_health(self, ask=False):
+    """Problems that would make the game crash on this car."""
+    if self.car is None or not self.car.saved:
+      return []
+    from .. import carbase
+    problems = carbase.check_folder(self.car.work_dir)
+    self.import_notes = [n for n in self.import_notes
+                         if not n[1].startswith('[car] ')]
+    for level, text in problems:
+      self.import_notes.insert(0, (level, '[car] ' + text, ''))
+    self._refresh_issues()
+    errors = [t for lv, t in problems if lv == 'error']
+    if errors and ask:
+      r = QtWidgets.QMessageBox.warning(
+        self, 'The game will crash on this car',
+        'This car cannot be loaded by the game yet:\n\n• ' +
+        '\n• '.join(errors[:8]) +
+        '\n\nBuild the car base from another car now?',
+        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
+      if r == QtWidgets.QMessageBox.Yes:
+        self.build_car_base()
+    return problems
 
   def _fill_ui_car(self, o):
     import json

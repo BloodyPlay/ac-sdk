@@ -158,7 +158,8 @@ def default_ui_car(name):
       'bhp': '', 'torque': '', 'weight': '', 'topspeed': '',
       'acceleration': '', 'pwratio': '',
     },
-    'torqueCurve': [], 'powerCurve': [], 'country': '', 'year': None,
+    'torqueCurve': [], 'powerCurve': [], 'country': '',
+    'year': __import__('datetime').date.today().year,
     'author': '', 'version': '1.0', 'url': '',
   }
 
