@@ -65,11 +65,16 @@ def validate(model: kn5.KN5, profile: str = 'generic') -> list[Issue]:
                             f'{sampler.texture}', mat.name))
 
   names = set()
+  seen = set()
   surfaces = []
   for node, _, path in model.root.walk() if model.root else ():
     check_name('node', node.name)
-    if node.name in names:
+    # A NODE and its mesh child sharing a name is the normal ksEditor
+    # layout, so only names repeated within the same kind are reported.
+    key = (node.name, node.is_mesh)
+    if key in seen:
       issues.append(Issue('warning', 'Duplicate node name', path))
+    seen.add(key)
     names.add(node.name)
     if not node.is_mesh:
       continue

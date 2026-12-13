@@ -19,7 +19,6 @@ def test_clean(model):
   ('material', 1, 'error', 'Material index'),
   ('material', -1, 'error', 'Material index'),
   ('indices', np.array([]), 'warning', 'no triangles'),
-  ('name', 'root', 'warning', 'Duplicate'),
   ('name', 'dráha', 'warning', 'Non-ASCII'),
 ])
 def test_mesh(model, field, value, level, message):
@@ -77,3 +76,15 @@ def test_track_surfaces(model):
   model.root.name = '2GROUP'
   info, = [i for i in validate(model, 'track') if i.level == 'info']
   assert '1ROAD' in info.message and '2GROUP' not in info.message
+
+
+def test_duplicate_names(model):
+  mesh = model.root.children[0]
+  # A NODE and a mesh with the same name are fine (ksEditor layout)
+  model.root.name = mesh.name
+  assert validate(model) == []
+  # Two meshes with the same name are reported
+  import copy
+  model.root.children.append(copy.deepcopy(mesh))
+  issue, = validate(model)
+  assert issue.level == 'warning' and 'Duplicate' in issue.message
