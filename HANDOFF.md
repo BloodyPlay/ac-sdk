@@ -141,3 +141,8 @@ moppius/blender-assetto-corsa-tools (Python writer).
 - 2026-12-13 (Claude): static spring sag in carphysics (front wheels of the
   real test car now within 2 mm in Y); wheel rotation check only looks at the
   tilt of the node's X axis (90° about X from Blender exports is fine).
+- 2026-12-13 (Claude): FIX BASEY sign (wheel centre = CG + BASEY; negative
+  = below the CG). Added GRAPHICS_PITCH_ROTATION (model tilt about the CG,
+  angle = -pitch) and made spring sag default. On the real test car with the
+  offset tuned in Content Manager ("Align using data") the wheel heights now
+  match within 2 mm (was 20 cm off: the car looked sunk in the SDK).

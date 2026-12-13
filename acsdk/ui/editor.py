@@ -258,7 +258,10 @@ class Editor(QtWidgets.QMainWindow):
     self.a_ghosts = self._act('Show physics tyres', self._toggle_ghosts, None,
                               'Translucent tyres with the size from '
                               'tyres.ini at the physics positions')
-    for a in (self.a_align, self.a_ghosts):
+    self.a_sag = self._act('Include spring sag', self._toggle_sag, None,
+                           'Lower the car by the static spring deflection '
+                           '(static load on the springs)')
+    for a in (self.a_align, self.a_ghosts, self.a_sag):
       a.setCheckable(True)
       a.setChecked(True)
 
@@ -274,7 +277,8 @@ class Editor(QtWidgets.QMainWindow):
       self.m_view.addAction(a)
     self.m_view.addSeparator()
     m_car = mb.addMenu('&Car')
-    for a in (self.a_car, self.a_data, None, self.a_align, self.a_ghosts,
+    for a in (self.a_car, self.a_data, None, self.a_align, self.a_sag,
+              self.a_ghosts,
               None, self.a_save_car, self.a_open_car, self.a_show_car):
       m_car.addSeparator() if a is None else m_car.addAction(a)
     mb.addMenu('&Help').addAction(self.a_about)
@@ -448,7 +452,7 @@ class Editor(QtWidgets.QMainWindow):
       a.setEnabled(has)
     for a in (self.a_data, self.a_save_car, self.a_show_car):
       a.setEnabled(has and self.car is not None)
-    for a in (self.a_align, self.a_ghosts):
+    for a in (self.a_align, self.a_ghosts, self.a_sag):
       a.setEnabled(has and self.layout is not None)
     self.a_reimport.setEnabled(has and self.source_kind == 'fbx')
 
@@ -1202,7 +1206,8 @@ class Editor(QtWidgets.QMainWindow):
     try:
       report = carcheck.analyze(self.model)
       self.layout = carphysics.load_layout(
-        self.car.data_dir, carphysics.front_sign_of(report))
+        self.car.data_dir, carphysics.front_sign_of(report),
+        with_sag=self.a_sag.isChecked())
       self._physics_report = report
     except Exception as exc:
       self.layout = None
@@ -1243,6 +1248,9 @@ class Editor(QtWidgets.QMainWindow):
 
   def _toggle_align(self, on):
     self._rebuild_view()
+
+  def _toggle_sag(self, on):
+    self._physics_changed()
 
   def _toggle_ghosts(self, on):
     self.view.show_ghosts = on

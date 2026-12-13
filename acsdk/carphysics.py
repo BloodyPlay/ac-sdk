@@ -6,19 +6,21 @@ reproduces the static ("design") position, like Content Manager's "Align
 using data":
 
   suspensions.ini [BASIC] WHEELBASE, CG_LOCATION (front weight fraction)
-                  [FRONT]/[REAR] TRACK, BASEY (CG height relative to the
-                  wheel centre: CG = wheel centre + BASEY)
+                  [FRONT]/[REAR] TRACK, BASEY (height of the wheel centre
+                  relative to the CG: negative = below the CG)
                   [GRAPHICS_OFFSETS] WHEEL_xx / SUSP_xx  (x offset, + = left)
   car.ini         [BASIC] GRAPHICS_OFFSET  x,y,z offset of the 3D model from
                   the physics centre (CG)
   tyres.ini       [FRONT]/[REAR] (or _N for the default compound) RADIUS,
                   WIDTH
 
-Static sag is included: the car sits on its springs, so each wheel moves up
-by the deflection of (sprung corner load) = k x + p x^2, with the corner
-load from car.ini TOTALMASS, CG_LOCATION and HUB_MASS, k = SPRING_RATE and
-p = PROGRESSIVE_SPRING_RATE. Not modelled: ROD_LENGTH, bump stops, camber,
-toe and GRAPHICS_PITCH_ROTATION. Positions are in model space: +X left,
+Static sag (`with_sag`, on by default): the car sitting on its springs moves
+each wheel up by x from (sprung corner load) = k x + p x^2, with the load from
+car.ini TOTALMASS, CG_LOCATION and HUB_MASS, k = SPRING_RATE and
+p = PROGRESSIVE_SPRING_RATE. car.ini GRAPHICS_PITCH_ROTATION (degrees) tilts
+the model about the CG. Checked on a real car against Content Manager's
+"Align using data": within 2 mm. Not modelled: ROD_LENGTH, bump stops,
+camber and toe. Positions are in model space: +X left,
 +Y up; the front direction is taken from the model's own wheels.
 """
 
@@ -86,7 +88,7 @@ def tyre_sizes(data_dir):
   return out
 
 
-def load_layout(data_dir, front_sign=1) -> PhysicsLayout | None:
+def load_layout(data_dir, front_sign=1, with_sag=True) -> PhysicsLayout | None:
   """Physics wheel/suspension positions in model space, or None when the
   data folder has no suspensions.ini."""
   susp = _load(os.path.join(data_dir, 'suspensions.ini'))
@@ -133,6 +135,11 @@ def load_layout(data_dir, front_sign=1) -> PhysicsLayout | None:
   else:
     lay.missing.append('car.ini: [BASIC] GRAPHICS_OFFSET')
 
+  pitch = _num(car.get('BASIC', 'GRAPHICS_PITCH_ROTATION'), 0.0) \
+    if car is not None else 0.0
+  lay.values['BASIC/GRAPHICS_PITCH_ROTATION'] = pitch or 0.0
+  a = np.radians(-(pitch or 0.0))
+  ca, sa = np.cos(a), np.sin(a)
   # The model sits at CG + GRAPHICS_OFFSET, so the CG is at -offset in
   # model space.
   cg = -offset
@@ -143,7 +150,13 @@ def load_layout(data_dir, front_sign=1) -> PhysicsLayout | None:
     track, basey = axles[axle]
     z = (wb * (1 - cgl)) if c[1] == 'F' else -(wb * cgl)
     side = 1 if c[0] == 'L' else -1
-    centre = cg + np.array([side * track / 2, -basey + sag[axle], s * z])
+    lift = sag[axle] if with_sag else 0.0
+    # Relative to the CG, in the physics frame (z forward), then tilted by
+    # the model's pitch rotation into model space.
+    y_rel, z_rel = basey + lift, z
+    y_m = y_rel * ca - z_rel * sa
+    z_m = y_rel * sa + z_rel * ca
+    centre = cg + np.array([side * track / 2, y_m, s * z_m])
     for kind in ('WHEEL', 'SUSP'):
       name = f'{kind}_{c}'
       gx = _num(susp.get('GRAPHICS_OFFSETS', name), 0.0)
