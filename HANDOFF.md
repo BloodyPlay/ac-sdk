@@ -28,6 +28,13 @@ acsdk/
   ui/editor.py Main window: docks Scene / Materials / Textures / Properties /
                Issues, File actions, import dialog, dark theme
   ui/panels.py NodePanel, MaterialPanel, TexturePanel
+  carcheck.py  Car node structure (WHEEL_/SUSP_/STEER_/COCKPIT_), checks, fixes
+  carfolder.py Car mod folder: temp folder on import, save to content/cars,
+               donor physics, lods.ini, AC detection through Steam
+  acdata.py    AC .ini / .lut / .rto editing that keeps comments and layout
+  ui/car_window.py   Car structure window (top view, slots, fixes)
+  ui/data_window.py  Car data window (INI form with comment hints, LUT graph)
+  ui/save_car.py     Save car mod dialog
   validate.py  Model checks (Codex)
   __main__.py  CLI: convert / info / validate (Codex)
 tests/       pytest suite, 33 tests; set ASSIMP_FBX_DIR for FBX reference tests
@@ -106,3 +113,10 @@ moppius/blender-assetto-corsa-tools (Python writer).
 - 2026-12-13 (Claude): AC-style viewport renderer, FBX material mapping,
   colour textures, missing-texture checker, View toggles (lighting, shadows,
   ground, sky).
+- 2026-12-13 (Claude): Car menu: car structure window, car mod folder
+  (temporary on import, Save asks where, default content/cars), donor
+  physics, car data editor (INI/LUT). Import report with placeholders
+  (ACSDK_PLACEHOLDER material, checker textures) for missing materials and
+  textures. Not done yet: reading ksEditor's <model>.fbx.ini persistence
+  (users have these next to their FBX), data.acd unpacking (see
+  github.com/philippkosarev/acd), skin editing.

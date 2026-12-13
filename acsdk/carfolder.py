@@ -1,0 +1,315 @@
+"""Assetto Corsa car mod folders.
+
+A car lives in `<AC>/content/cars/<car_id>/`:
+
+  <model>.kn5            the model (data/lods.ini says which file)
+  data/                  physics and setup (*.ini, *.lut, *.rto); the game
+                         reads data.acd instead when it exists
+  ui/ui_car.json         name, brand, class, specs shown in menus
+  ui/badge.png           brand logo
+  skins/<skin>/          textures that replace the model's, preview.jpg,
+                         livery.png, ui_skin.json
+  texture/, animations/, extension/ (CSP ext_config.ini), sfx/
+  collider.kn5, driver_base_pos.knh, body_shadow.png, tyre_N_shadow.png
+
+`CarProject` keeps a working folder: a temporary one right after an FBX
+import, and the real car folder once it has been saved.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+
+from . import kn5
+from .acdata import IniDoc
+
+SUBDIRS = ('data', 'ui', 'skins', 'texture', 'animations', 'extension', 'sfx')
+# Files worth taking from a donor car together with its data folder
+DONOR_FILES = ('collider.kn5', 'driver_base_pos.knh', 'body_shadow.png',
+               'tyre_0_shadow.png', 'tyre_1_shadow.png', 'tyre_2_shadow.png',
+               'tyre_3_shadow.png')
+
+
+def car_id(name: str) -> str:
+  """Folder-safe car id: lower case ASCII, digits and underscores."""
+  s = name.strip().lower()
+  s = re.sub(r'[^a-z0-9_]+', '_', s)
+  s = re.sub(r'_+', '_', s).strip('_')
+  return s or 'new_car'
+
+
+# ---------------------------------------------------------------------------
+# Finding the game
+# ---------------------------------------------------------------------------
+
+def _steam_dirs():
+  out = []
+  if sys.platform.startswith('win'):
+    try:
+      import winreg
+      for hive, key in ((winreg.HKEY_CURRENT_USER, r'Software\Valve\Steam'),
+                        (winreg.HKEY_LOCAL_MACHINE,
+                         r'SOFTWARE\WOW6432Node\Valve\Steam')):
+        try:
+          with winreg.OpenKey(hive, key) as k:
+            for value in ('SteamPath', 'InstallPath'):
+              try:
+                out.append(winreg.QueryValueEx(k, value)[0])
+              except OSError:
+                pass
+        except OSError:
+          pass
+    except ImportError:
+      pass
+    for d in (r'C:\Program Files (x86)\Steam', r'C:\Program Files\Steam'):
+      out.append(d)
+  else:
+    home = os.path.expanduser('~')
+    out += [os.path.join(home, '.local', 'share', 'Steam'),
+            os.path.join(home, '.steam', 'steam'),
+            os.path.join(home, '.var', 'app', 'com.valvesoftware.Steam',
+                         'data', 'Steam')]
+  seen = []
+  for d in out:
+    d = os.path.normpath(d)
+    if os.path.isdir(d) and d not in seen:
+      seen.append(d)
+  return seen
+
+
+def _libraries(steam_dir):
+  libs = [steam_dir]
+  vdf = os.path.join(steam_dir, 'steamapps', 'libraryfolders.vdf')
+  if not os.path.isfile(vdf):
+    vdf = os.path.join(steam_dir, 'config', 'libraryfolders.vdf')
+  try:
+    with open(vdf, encoding='utf-8', errors='replace') as fp:
+      text = fp.read()
+  except OSError:
+    return libs
+  for m in re.finditer(r'"path"\s+"([^"]+)"', text):
+    libs.append(m.group(1).replace('\\\\', '\\'))
+  return libs
+
+
+def is_ac_dir(path):
+  return bool(path) and os.path.isdir(os.path.join(path, 'content', 'cars'))
+
+
+def find_ac_dir():
+  """Finds the Assetto Corsa folder through Steam, or returns None."""
+  for steam in _steam_dirs():
+    for lib in _libraries(steam):
+      p = os.path.join(lib, 'steamapps', 'common', 'assettocorsa')
+      if is_ac_dir(p):
+        return os.path.normpath(p)
+  return None
+
+
+def cars_dir(ac_dir):
+  return os.path.join(ac_dir, 'content', 'cars') if ac_dir else None
+
+
+# ---------------------------------------------------------------------------
+# Car folder contents
+# ---------------------------------------------------------------------------
+
+def lods_model(folder):
+  """The LOD_0 model file named in data/lods.ini, if any."""
+  p = os.path.join(folder, 'data', 'lods.ini')
+  if not os.path.isfile(p):
+    return None
+  f = IniDoc.load(p).get('LOD_0', 'FILE')
+  return f or None
+
+
+def find_model(folder):
+  """Best guess of the main .kn5 of a car folder."""
+  name = lods_model(folder)
+  if name and os.path.isfile(os.path.join(folder, name)):
+    return os.path.join(folder, name)
+  try:
+    files = [f for f in os.listdir(folder) if f.lower().endswith('.kn5')
+             and f.lower() != 'collider.kn5']
+  except OSError:
+    return None
+  if not files:
+    return None
+  files.sort(key=lambda f: ('lod' in f.lower(),
+                            -os.path.getsize(os.path.join(folder, f))))
+  return os.path.join(folder, files[0])
+
+
+def is_car_folder(folder):
+  return os.path.isdir(os.path.join(folder, 'data')) or \
+    os.path.isfile(os.path.join(folder, 'data.acd')) or \
+    find_model(folder) is not None
+
+
+def default_ui_car(name):
+  return {
+    'name': name, 'brand': '', 'description': '', 'tags': [],
+    'class': 'street', 'specs': {
+      'bhp': '', 'torque': '', 'weight': '', 'topspeed': '',
+      'acceleration': '', 'pwratio': '',
+    },
+    'torqueCurve': [], 'powerCurve': [], 'country': '', 'year': None,
+    'author': '', 'version': '1.0', 'url': '',
+  }
+
+
+def write_lods(folder, model_file):
+  """Creates or updates data/lods.ini so LOD_0 is `model_file`."""
+  p = os.path.join(folder, 'data', 'lods.ini')
+  os.makedirs(os.path.dirname(p), exist_ok=True)
+  if os.path.isfile(p):
+    doc = IniDoc.load(p)
+    if doc.get('LOD_0', 'FILE') == model_file:
+      return False
+    doc.set('LOD_0', 'FILE', model_file)
+    doc.save(backup=True)
+    return True
+  text = ('[COCKPIT_HR]\nDISTANCE_SWITCH=0\n\n'
+          f'[LOD_0]\nFILE={model_file}\nIN=0\nOUT=500\n')
+  with open(p, 'w', encoding='utf-8') as fp:
+    fp.write(text)
+  return True
+
+
+def copy_donor(donor, folder, overwrite=False):
+  """Copies physics data and helper files from another car folder.
+
+  Returns a list of what was copied. data.acd cannot be reused (it is
+  encrypted with the folder name), so the donor needs an unpacked data/.
+  """
+  done = []
+  src_data = os.path.join(donor, 'data')
+  if not os.path.isdir(src_data):
+    raise FileNotFoundError(
+      'The donor car has no unpacked data folder. data.acd is tied to its '
+      'folder name and cannot be reused; unpack it first (Content Manager: '
+      'car > Unpack data).')
+  dst_data = os.path.join(folder, 'data')
+  os.makedirs(dst_data, exist_ok=True)
+  for name in os.listdir(src_data):
+    s = os.path.join(src_data, name)
+    d = os.path.join(dst_data, name)
+    if os.path.isfile(s) and (overwrite or not os.path.exists(d)):
+      shutil.copy2(s, d)
+      done.append(f'data/{name}')
+  for name in DONOR_FILES:
+    s = os.path.join(donor, name)
+    d = os.path.join(folder, name)
+    if os.path.isfile(s) and (overwrite or not os.path.exists(d)):
+      shutil.copy2(s, d)
+      done.append(name)
+  return done
+
+
+class CarProject:
+  """The car folder an imported model is being built into."""
+
+  def __init__(self, cid, work_dir, saved=False):
+    self.car_id = cid
+    self.work_dir = work_dir      # temp folder until saved, then the car
+    self.saved = saved
+    self.model_file = f'{cid}.kn5'
+
+  @classmethod
+  def create_temp(cls, name):
+    cid = car_id(name)
+    base = os.path.join(tempfile.gettempdir(), 'ac-sdk')
+    os.makedirs(base, exist_ok=True)
+    work = tempfile.mkdtemp(prefix=f'{cid}_', dir=base)
+    # The folder is named after the model, inside a unique parent
+    work_car = os.path.join(work, cid)
+    proj = cls(cid, work_car)
+    proj.make_structure(name)
+    return proj
+
+  @classmethod
+  def open_folder(cls, folder):
+    folder = os.path.normpath(folder)
+    proj = cls(os.path.basename(folder), folder, saved=True)
+    model = find_model(folder)
+    if model:
+      proj.model_file = os.path.basename(model)
+    return proj
+
+  def make_structure(self, display_name=None):
+    os.makedirs(self.work_dir, exist_ok=True)
+    for d in SUBDIRS:
+      os.makedirs(os.path.join(self.work_dir, d), exist_ok=True)
+    ui = os.path.join(self.work_dir, 'ui', 'ui_car.json')
+    if not os.path.isfile(ui):
+      with open(ui, 'w', encoding='utf-8') as fp:
+        json.dump(default_ui_car(display_name or self.car_id), fp, indent=2,
+                  ensure_ascii=False)
+    skins = os.path.join(self.work_dir, 'skins')
+    if not any(os.path.isdir(os.path.join(skins, s)) for s in os.listdir(skins)):
+      d = os.path.join(skins, 'default')
+      os.makedirs(d, exist_ok=True)
+      with open(os.path.join(d, 'ui_skin.json'), 'w', encoding='utf-8') as fp:
+        json.dump({'skinname': 'Default', 'drivername': '', 'country': '',
+                   'team': '', 'number': '0', 'priority': 1}, fp, indent=2)
+    ext = os.path.join(self.work_dir, 'extension', 'ext_config.ini')
+    if not os.path.isfile(ext):
+      with open(ext, 'w', encoding='utf-8') as fp:
+        fp.write('; Custom Shaders Patch settings for this car\n')
+    write_lods(self.work_dir, self.model_file)
+
+  @property
+  def model_path(self):
+    return os.path.join(self.work_dir, self.model_file)
+
+  @property
+  def data_dir(self):
+    return os.path.join(self.work_dir, 'data')
+
+  def write_model(self, model: kn5.KN5, backup=True):
+    path = self.model_path
+    if backup and self.saved and os.path.isfile(path) and \
+        not os.path.exists(path + '.bak'):
+      shutil.copy2(path, path + '.bak')
+    kn5.write(model, path)
+    write_lods(self.work_dir, self.model_file)
+    return path
+
+  def save_to(self, dest, model: kn5.KN5, model_file=None):
+    """Copies the working folder to `dest` (merging into an existing car
+    folder without deleting anything), writes the model there, and makes
+    `dest` the working folder."""
+    dest = os.path.normpath(dest)
+    if model_file:
+      self.model_file = model_file
+    if os.path.normcase(dest) != os.path.normcase(self.work_dir):
+      os.makedirs(dest, exist_ok=True)
+      for root, dirs, files in os.walk(self.work_dir):
+        rel = os.path.relpath(root, self.work_dir)
+        target = os.path.join(dest, rel) if rel != '.' else dest
+        os.makedirs(target, exist_ok=True)
+        for f in files:
+          s = os.path.join(root, f)
+          d = os.path.join(target, f)
+          if f.lower().endswith('.kn5') and f != self.model_file:
+            continue
+          if os.path.exists(d) and rel in ('ui', 'skins', 'extension') or \
+              (os.path.exists(d) and rel.startswith('skins')):
+            continue          # keep the existing car's UI, skins, CSP config
+          if os.path.exists(d) and rel == 'data' and f != 'lods.ini':
+            continue          # keep the existing car's physics
+          if os.path.exists(d) and rel == 'data' and f == 'lods.ini':
+            continue          # updated below, keeping its other sections
+          shutil.copy2(s, d)
+      old = self.work_dir
+      self.work_dir = dest
+      if old.startswith(os.path.join(tempfile.gettempdir(), 'ac-sdk')):
+        shutil.rmtree(os.path.dirname(old), ignore_errors=True)
+    self.saved = True
+    self.make_structure()
+    return self.write_model(model)

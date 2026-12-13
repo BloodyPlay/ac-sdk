@@ -10,7 +10,7 @@ import traceback
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 
-from .. import __version__, convert, fbx, kn5, project, viewer
+from .. import __version__, carfolder, convert, fbx, kn5, project, viewer
 from .panels import MaterialPanel, NodePanel, TexturePanel
 
 APP = 'ac-sdk'
@@ -163,6 +163,10 @@ class Editor(QtWidgets.QMainWindow):
     self.dirty = False
     self._jobs = set()
     self._mesh_index = {}       # id(node) -> viewport mesh index
+    self.car_window = None
+    self.data_window = None
+    self.car = None             # carfolder.CarProject
+    self.import_notes = []      # (level, message, target) kept in Issues
     self._build_actions()
     self._build_ui()
     self._refresh_timer = QtCore.QTimer(self, singleShot=True, interval=150)
@@ -217,24 +221,40 @@ class Editor(QtWidgets.QMainWindow):
       a.setCheckable(True)
       a.setChecked(True)
     self.a_about = self._act('About', self._about)
+    self.a_car = self._act('Car structure…', self.open_car_window, 'Ctrl+K',
+                           'Wheels, suspension and steering nodes')
+    self.a_data = self._act('Car data…', self.open_data_window, 'Ctrl+D',
+                            'Edit car.ini, engine.ini, suspensions.ini, …')
+    self.a_save_car = self._act('Save car mod as…', self.save_car_as,
+                                'Ctrl+Shift+S',
+                                'Choose where the car folder is saved')
+    self.a_open_car = self._act('Open car folder…', self.open_car_dialog,
+                                'Ctrl+Shift+O', 'Open a car mod from the game')
+    self.a_show_car = self._act('Show car folder', self._show_car_folder)
 
     mb = self.menuBar()
     m = mb.addMenu('&File')
-    for a in (self.a_open_fbx, self.a_open_kn5, None, self.a_reimport,
-              self.a_save, self.a_export, None, self.a_quit):
+    for a in (self.a_open_fbx, self.a_open_kn5, self.a_open_car, None,
+              self.a_reimport, self.a_save, self.a_save_car, self.a_export,
+              None, self.a_quit):
       m.addSeparator() if a is None else m.addAction(a)
     self.m_view = mb.addMenu('&View')
     for a in (self.a_fit, self.a_tex, self.a_lit, self.a_shadows,
               self.a_ground, self.a_sky, self.a_wire, self.a_shot):
       self.m_view.addAction(a)
     self.m_view.addSeparator()
+    m_car = mb.addMenu('&Car')
+    for a in (self.a_car, self.a_data, None, self.a_save_car, self.a_open_car,
+              self.a_show_car):
+      m_car.addSeparator() if a is None else m_car.addAction(a)
     mb.addMenu('&Help').addAction(self.a_about)
 
     tb = self.addToolBar('Main')
     tb.setObjectName('main_toolbar')
     tb.setMovable(False)
     for a in (self.a_open_fbx, self.a_open_kn5, self.a_reimport, None,
-              self.a_save, self.a_export, None, self.a_fit, self.a_tex,
+              self.a_save, self.a_export, None, self.a_car, self.a_data, None,
+              self.a_fit, self.a_tex,
               self.a_lit, self.a_shadows, self.a_ground, self.a_sky,
               self.a_wire):
       tb.addSeparator() if a is None else tb.addAction(a)
@@ -352,6 +372,9 @@ class Editor(QtWidgets.QMainWindow):
 
     self.stats = QtWidgets.QLabel()
     self.statusBar().addPermanentWidget(self.stats)
+    self.car_label = QtWidgets.QLabel()
+    self.car_label.setStyleSheet('color: palette(placeholder-text);')
+    self.statusBar().addWidget(self.car_label)
 
   # Title / state -----------------------------------------------------------
   def _update_title(self):
@@ -361,8 +384,11 @@ class Editor(QtWidgets.QMainWindow):
 
   def _update_actions(self):
     has = self.model is not None
-    for a in (self.a_save, self.a_export, self.a_fit, self.a_shot):
+    for a in (self.a_save, self.a_export, self.a_fit, self.a_shot,
+              self.a_car):
       a.setEnabled(has)
+    for a in (self.a_data, self.a_save_car, self.a_show_car):
+      a.setEnabled(has and self.car is not None)
     self.a_reimport.setEnabled(has and self.source_kind == 'fbx')
 
   def _set_dirty(self, on=True):
@@ -473,20 +499,82 @@ class Editor(QtWidgets.QMainWindow):
       model, notes, imported, saved_ = res
       self.fbx_options = (up, scale)
       self.export_path = (saved_ or {}).get('export_path')
+      folder = (saved_ or {}).get('car_folder')
+      stem = os.path.splitext(os.path.basename(path))[0]
+      if folder and os.path.isdir(folder):
+        self.car = carfolder.CarProject.open_folder(folder)
+        mf = (saved_ or {}).get('car_model_file')
+        if mf:
+          self.car.model_file = mf
+      else:
+        self.car = carfolder.CarProject.create_temp(stem)
+      report = getattr(model, 'import_report', None)
+      self.import_notes = [('info', n, '') for n in notes]
       self._set_model(model, path, 'fbx', imported)
-      for n in notes:
-        self._log('info', n, '')
       msg = f'Imported {os.path.basename(path)}'
       if saved_:
         msg += ' (saved settings applied)'
       self.statusBar().showMessage(msg, 6000)
+      self._show_import_report(report)
 
     self._run(f'Importing {os.path.basename(path)}…', job, on_result=done)
 
-  def open_kn5(self, path):
+  def open_kn5(self, path, car=None):
     self.settings.setValue('last_dir', os.path.dirname(path))
+
+    def done(m):
+      folder = os.path.dirname(os.path.abspath(path))
+      self.car = car or (carfolder.CarProject.open_folder(folder)
+                         if carfolder.is_car_folder(folder) and
+                         os.path.isdir(os.path.join(folder, 'data'))
+                         else None)
+      if self.car is not None:
+        self.car.model_file = os.path.basename(path)
+      self.import_notes = []
+      self._set_model(m, path, 'kn5', set())
     self._run(f'Opening {os.path.basename(path)}…', kn5.read, path,
-              on_result=lambda m: self._set_model(m, path, 'kn5', set()))
+              on_result=done)
+
+  def open_car_dialog(self):
+    if not self._confirm_discard():
+      return
+    start = self.settings.value('ac_dir') or carfolder.find_ac_dir() or ''
+    start = carfolder.cars_dir(start) if carfolder.is_ac_dir(start) else start
+    d = QtWidgets.QFileDialog.getExistingDirectory(self, 'Open car folder',
+                                                   start)
+    if not d:
+      return
+    model = carfolder.find_model(d)
+    if not model:
+      QtWidgets.QMessageBox.warning(self, 'Open car folder',
+                                    'No .kn5 model was found in this folder.')
+      return
+    self.open_kn5(model, car=carfolder.CarProject.open_folder(d))
+
+  def _show_import_report(self, report):
+    if report is None:
+      return
+    lines = convert.report_lines(report)
+    if not lines:
+      self.import_notes.insert(0, ('ok', 'All materials and textures are OK.',
+                                   ''))
+      self._refresh_issues()
+      self.statusBar().showMessage(
+        'Imported: all materials and textures are OK.', 8000)
+      return
+    for line in lines:
+      self.import_notes.insert(0, ('warning', line, ''))
+    self._refresh_issues()
+    box = QtWidgets.QMessageBox(self)
+    box.setIcon(QtWidgets.QMessageBox.Warning)
+    box.setWindowTitle('Import: materials and textures')
+    box.setText('Some objects have no material or are missing textures.')
+    box.setInformativeText(
+      'Placeholders (black/magenta checker) were created and assigned so the '
+      'engine does not complain and the game starts. Replace them in the '
+      'Materials and Textures tabs.')
+    box.setDetailedText('\n'.join(lines))
+    box.exec()
 
   def reimport(self):
     if self.source_kind != 'fbx' or not self.source:
@@ -528,6 +616,11 @@ class Editor(QtWidgets.QMainWindow):
     self._rebuild_view(keep_camera=keep_camera)
     self._refresh_issues()
     self._update_actions()
+    self._refresh_car_window()
+    self._update_car_label()
+    if self.data_window is not None and self.data_window.isVisible() and \
+        self.car is not None:
+      self.data_window.set_folder(self.car.data_dir, self.car.car_id)
 
   # Saving ------------------------------------------------------------------
   def _settings_payload(self):
@@ -540,15 +633,14 @@ class Editor(QtWidgets.QMainWindow):
       return False
     try:
       if self.source_kind == 'fbx':
-        sp = project.settings_path(self.source)
-        project.save(sp, self.model, self.imported_textures)
-        data = project.load(sp)
-        data.update(self._settings_payload())
-        import json
-        with open(sp, 'w', encoding='utf-8') as fp:
-          json.dump(data, fp, indent=1)
-        self.statusBar().showMessage(f'Settings saved to {os.path.basename(sp)}',
-                                     6000)
+        if self.car is not None and not self.car.saved:
+          if not self.save_car_as():
+            return False
+        elif self.car is not None:
+          self.car.write_model(self.model)
+        self._save_fbx_settings()
+        where = self.car.work_dir if self.car else self.source
+        self.statusBar().showMessage(f'Saved to {where}', 8000)
       else:
         bak = self.source + '.bak'
         if not os.path.exists(bak):
@@ -562,6 +654,132 @@ class Editor(QtWidgets.QMainWindow):
       return False
     self._set_dirty(False)
     return True
+
+  def _save_fbx_settings(self):
+    sp = project.settings_path(self.source)
+    project.save(sp, self.model, self.imported_textures)
+    data = project.load(sp)
+    data.update(self._settings_payload())
+    if self.car is not None and self.car.saved:
+      data['car_folder'] = self.car.work_dir
+      data['car_model_file'] = self.car.model_file
+    import json
+    with open(sp, 'w', encoding='utf-8') as fp:
+      json.dump(data, fp, indent=1)
+
+  def save_car_as(self):
+    if not self.model:
+      return False
+    if self.car is None:
+      stem = os.path.splitext(os.path.basename(self.source or 'car'))[0]
+      self.car = carfolder.CarProject.create_temp(stem)
+    from .save_car import SaveCarDialog
+    stem = os.path.splitext(os.path.basename(self.source or ''))[0]
+    dlg = SaveCarDialog(self, self.car, self.settings, display_name=stem)
+    if dlg.exec() != QtWidgets.QDialog.Accepted:
+      return False
+    o = dlg.options()
+    QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
+    try:
+      if not self.car.saved:
+        self._fill_ui_car(o)
+        if o['donor']:
+          copied = carfolder.copy_donor(o['donor'], self.car.work_dir)
+          self._log('info', f'Copied {len(copied)} file(s) from the donor car',
+                    '')
+      path = self.car.save_to(o['dest'], self.model, o['model_file'])
+      if o['donor']:
+        carfolder.copy_donor(o['donor'], self.car.work_dir)
+      self._write_preview()
+    except Exception as exc:
+      QtWidgets.QApplication.restoreOverrideCursor()
+      self._error('Save car mod', f'{exc}\n\n{traceback.format_exc()}')
+      return False
+    QtWidgets.QApplication.restoreOverrideCursor()
+    if self.source_kind == 'fbx':
+      self._save_fbx_settings()
+    self._set_dirty(False)
+    self._update_car_label()
+    self._update_actions()
+    self.statusBar().showMessage(f'Car saved: {path}', 10000)
+    if self.data_window is not None and self.data_window.isVisible():
+      self.data_window.set_folder(self.car.data_dir, self.car.car_id)
+    return True
+
+  def _fill_ui_car(self, o):
+    import json
+    p = os.path.join(self.car.work_dir, 'ui', 'ui_car.json')
+    try:
+      with open(p, encoding='utf-8-sig') as fp:
+        data = json.load(fp)
+    except (OSError, ValueError):
+      data = carfolder.default_ui_car(o['name'])
+    if o['name']:
+      data['name'] = o['name']
+    if o['brand']:
+      data['brand'] = o['brand']
+    with open(p, 'w', encoding='utf-8') as fp:
+      json.dump(data, fp, indent=2, ensure_ascii=False)
+
+  def _write_preview(self):
+    """A preview.jpg for skins that have none, from the viewport."""
+    skins = os.path.join(self.car.work_dir, 'skins')
+    try:
+      names = [n for n in os.listdir(skins)
+               if os.path.isdir(os.path.join(skins, n))]
+    except OSError:
+      return
+    img = None
+    for n in names:
+      p = os.path.join(skins, n, 'preview.jpg')
+      if not os.path.exists(p):
+        if img is None:
+          img = self.view.grabFramebuffer()
+        img.save(p, 'JPG', 90)
+
+  def _update_car_label(self):
+    if self.car is None:
+      self.car_label.setText('')
+      return
+    state = '' if self.car.saved else ' (temporary — Save to choose where)'
+    self.car_label.setText(f'Car folder: {self.car.work_dir}{state}')
+
+  def _show_car_folder(self):
+    if self.car is not None:
+      QtGui.QDesktopServices.openUrl(
+        QtCore.QUrl.fromLocalFile(self.car.work_dir))
+
+  def open_data_window(self):
+    if self.car is None:
+      return
+    data = self.car.data_dir
+    os.makedirs(data, exist_ok=True)
+    files = [f for f in os.listdir(data) if not f.lower().endswith('.bak')]
+    if len(files) <= 1:     # only lods.ini
+      r = QtWidgets.QMessageBox.question(
+        self, 'Car data',
+        'This car has no physics data yet. Copy it from another car '
+        '(its unpacked data folder)?')
+      if r == QtWidgets.QMessageBox.Yes:
+        start = self.settings.value('ac_dir') or carfolder.find_ac_dir() or ''
+        start = carfolder.cars_dir(start) if carfolder.is_ac_dir(start) else ''
+        d = QtWidgets.QFileDialog.getExistingDirectory(self, 'Donor car',
+                                                       start)
+        if d:
+          try:
+            done = carfolder.copy_donor(d, self.car.work_dir)
+            carfolder.write_lods(self.car.work_dir, self.car.model_file)
+            self.statusBar().showMessage(
+              f'Copied {len(done)} file(s) from {os.path.basename(d)}', 8000)
+          except FileNotFoundError as exc:
+            QtWidgets.QMessageBox.warning(self, 'Car data', str(exc))
+    from .data_window import DataWindow
+    if self.data_window is None:
+      self.data_window = DataWindow(self)
+    self.data_window.set_folder(data, self.car.car_id)
+    self.data_window.show()
+    self.data_window.raise_()
+    self.data_window.activateWindow()
 
   def export_kn5(self):
     if not self.model:
@@ -670,6 +888,9 @@ class Editor(QtWidgets.QMainWindow):
       self._refresh_timer.start()
     self._set_dirty(True)
     self._issues_timer.start()
+    if kind == 'name' and self.car_window is not None and \
+        self.car_window.isVisible():
+      self.car_window.refresh()
 
   # Materials ---------------------------------------------------------------
   def _fill_materials(self, select=None):
@@ -910,7 +1131,7 @@ class Editor(QtWidgets.QMainWindow):
 
   # Issues ------------------------------------------------------------------
   def _log(self, level, message, target):
-    icons = {'error': '⛔', 'warning': '⚠', 'info': 'ℹ'}
+    icons = {'error': '⛔', 'warning': '⚠', 'info': 'ℹ', 'ok': '✔'}
     it = QtWidgets.QTreeWidgetItem([icons.get(level, ''), message, target])
     it.setData(0, ROLE_OBJ, level)
     self.issues.addTopLevelItem(it)
@@ -923,7 +1144,8 @@ class Editor(QtWidgets.QMainWindow):
       found = run_validation(self.model)
     except Exception as exc:
       found = [('error', f'Validation failed: {exc}', '')]
-    order = {'error': 0, 'warning': 1, 'info': 2}
+    found = list(self.import_notes) + list(found)
+    order = {'error': 0, 'warning': 1, 'ok': 2, 'info': 3}
     for level, msg, target in sorted(found, key=lambda x: order.get(x[0], 3)):
       self._log(level, msg, target)
     errors = sum(1 for f in found if f[0] == 'error')
@@ -949,6 +1171,37 @@ class Editor(QtWidgets.QMainWindow):
         self.d_tex.raise_()
         self.tex_list.setCurrentRow(i)
         return
+
+  # Car structure -----------------------------------------------------------
+  def open_car_window(self):
+    if not self.model:
+      return
+    from .car_window import CarStructureWindow
+    if self.car_window is None:
+      self.car_window = CarStructureWindow(self)
+      self.car_window.select_node.connect(self._select_node)
+      self.car_window.model_changed.connect(self._car_fixed)
+    self.car_window.set_model(self.model, os.path.basename(self.source or ''))
+    self.car_window.show()
+    self.car_window.raise_()
+    self.car_window.activateWindow()
+
+  def _select_node(self, node):
+    it = self._node_items.get(id(node))
+    if it is not None:
+      self.d_scene.raise_()
+      self.tree.setCurrentItem(it)
+      self.tree.scrollToItem(it)
+
+  def _car_fixed(self):
+    self._fill_tree()
+    self._set_dirty(True)
+    self._rebuild_view()
+    self._issues_timer.start()
+
+  def _refresh_car_window(self):
+    if self.car_window is not None and self.car_window.isVisible():
+      self.car_window.set_model(self.model, os.path.basename(self.source or ''))
 
   # Misc --------------------------------------------------------------------
   def _about(self):

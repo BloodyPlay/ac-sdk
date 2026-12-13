@@ -128,6 +128,22 @@ def _color_texture(model, mat_name, color, alpha):
   return name
 
 
+PLACEHOLDER_MATERIAL = 'ACSDK_PLACEHOLDER'
+
+
+def checker_dds(size=64, cells=8):
+  """Black/magenta checker as DDS: the placeholder for missing textures."""
+  import io
+  import numpy as np
+  from PIL import Image
+  y, x = np.mgrid[0:size, 0:size] // (size // cells)
+  img = np.zeros((size, size, 3), np.uint8)
+  img[(x + y) % 2 == 0] = (255, 0, 220)
+  buf = io.BytesIO()
+  Image.fromarray(img).save(buf, 'DDS', pixel_format='DXT1')
+  return buf.getvalue()
+
+
 def material_from_scene(sm, model):
   """Builds a KN5 material from an FBX material, choosing a shader and
   property values from its colour, gloss, metalness, opacity, emission
@@ -213,12 +229,16 @@ def scene_to_kn5(scene: Scene, root_name=None) -> tuple[kn5.KN5, list]:
 
   # Textures
   tex_names = {}
+  report = {'no_material': [], 'missing_textures': {}, 'placeholders': []}
+  missing = set()
   for st in scene.textures:
     data = _texture_bytes(st)
     if data is None:
-      notes.append(f'Texture {st.name!r} was not found next to the FBX; '
-                   'add it in the Textures tab.')
-      continue
+      # Placeholder with the same name: the game loads, and the checker
+      # shows where the real texture belongs. Replace it in Textures.
+      missing.add(st.name)
+      report['placeholders'].append(st.name)
+      data = checker_dds()
     model.textures.append(kn5.Texture(st.name, data))
     tex_names[id(st)] = st.name
 
@@ -230,10 +250,13 @@ def scene_to_kn5(scene: Scene, root_name=None) -> tuple[kn5.KN5, list]:
     if key in mat_index:
       return mat_index[key]
     if sm is None:
-      m = kn5.Material('DEFAULT')
+      # Placeholder so the game does not complain about a missing material
+      m = kn5.Material(PLACEHOLDER_MATERIAL)
       shaders.apply_preset(m, 'ksPerPixel')
-      m.set_texture('txDiffuse', _color_texture(model, 'DEFAULT',
-                                                (0.7, 0.7, 0.7), 1.0))
+      tex_name = 'acsdk_placeholder.dds'
+      if model.texture(tex_name) is None:
+        model.textures.append(kn5.Texture(tex_name, checker_dds()))
+      m.set_texture('txDiffuse', tex_name)
     else:
       m, note = material_from_scene(sm, model)
       if note:
@@ -246,6 +269,8 @@ def scene_to_kn5(scene: Scene, root_name=None) -> tuple[kn5.KN5, list]:
     node = kn5.Node(kind=kn5.NODE, name=obj.name,
                     matrix=obj.matrix.astype(np.float32))
     meshes = [m for m in obj.meshes if len(m.indices)]
+    if any(sm.material is None for sm in meshes):
+      report['no_material'].append(obj.name)
     for i, sm in enumerate(meshes):
       mi = material_index(sm.material)
       mat = model.materials[mi]
@@ -271,4 +296,24 @@ def scene_to_kn5(scene: Scene, root_name=None) -> tuple[kn5.KN5, list]:
   model.root = root
   if not model.materials:
     model.materials.append(kn5.Material('DEFAULT'))
+  for m in model.materials:
+    for smp in m.samplers:
+      if smp.texture in missing:
+        report['missing_textures'].setdefault(smp.texture, []).append(m.name)
+  model.import_report = report
   return model, notes
+
+
+def report_lines(report):
+  """Human-readable lines for an import report (see scene_to_kn5)."""
+  lines = []
+  if report['no_material']:
+    names = ', '.join(report['no_material'][:20])
+    more = len(report['no_material']) - 20
+    lines.append(f'{len(report["no_material"])} object(s) have no material: '
+                 f'{names}{f" … (+{more})" if more > 0 else ""}. '
+                 f'They got the placeholder material {PLACEHOLDER_MATERIAL}.')
+  for tex, mats in report['missing_textures'].items():
+    lines.append(f'Texture {tex!r} was not found (used by '
+                 f'{", ".join(mats)}); a placeholder was embedded.')
+  return lines
