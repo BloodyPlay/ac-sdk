@@ -6,3 +6,4 @@ venv/
 *.kn5
 *.fbx
 *.FBX
+/acsdk/universal_base/

@@ -452,10 +452,10 @@ class Editor(QtWidgets.QMainWindow):
 
   def _update_actions(self):
     has = self.model is not None
-    for a in (self.a_save, self.a_export, self.a_fit, self.a_shot,
+    for a in (self.a_save, self.a_save_car, self.a_export, self.a_fit, self.a_shot,
               self.a_car):
       a.setEnabled(has)
-    for a in (self.a_data, self.a_save_car, self.a_show_car, self.a_base):
+    for a in (self.a_data, self.a_show_car, self.a_base):
       a.setEnabled(has and self.car is not None)
     for a in (self.a_align, self.a_ghosts, self.a_sag):
       a.setEnabled(has and self.layout is not None)
@@ -754,6 +754,7 @@ class Editor(QtWidgets.QMainWindow):
     if self.car is None:
       stem = os.path.splitext(os.path.basename(self.source or 'car'))[0]
       self.car = carfolder.CarProject.create_temp(stem)
+    from .. import carbase, universal
     from .save_car import SaveCarDialog
     stem = os.path.splitext(os.path.basename(self.source or ''))[0]
     dlg = SaveCarDialog(self, self.car, self.settings, display_name=stem)
@@ -762,16 +763,28 @@ class Editor(QtWidgets.QMainWindow):
     o = dlg.options()
     QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
     try:
-      if not self.car.saved:
-        self._fill_ui_car(o)
-      path = self.car.save_to(o['dest'], self.model, o['model_file'])
       base = None
-      if o['donor'] is not None:
-        from .. import carbase
-        base = carbase.build_base(self.model, self.car.work_dir,
-                                  o['donor'] or None, self.car.model_file,
-                                  o['name'] or None)
+      if o['donor'] == '' and universal.is_new(o['dest']):
+        self.car, self.model, base = universal.create(
+          self.model, o['dest'], o['model_file'], o['name'], o['brand'], self.car)
+        path = self.car.model_path
+        if self.source_kind == 'kn5':
+          self.source = path
+        self._set_model(self.model, self.source, self.source_kind,
+                        self.imported_textures, keep_camera=True)
+      else:
+        if not self.car.saved:
+          self._fill_ui_car(o)
+        path = self.car.save_to(o['dest'], self.model, o['model_file'])
+        if o['donor'] is not None:
+          base = carbase.build_base(self.model, self.car.work_dir,
+                                    o['donor'] or None, self.car.model_file,
+                                    o['name'] or None)
       self._write_preview()
+    except carbase.BaseError as exc:
+      QtWidgets.QApplication.restoreOverrideCursor()
+      QtWidgets.QMessageBox.warning(self, 'Save car mod', str(exc))
+      return False
     except Exception as exc:
       QtWidgets.QApplication.restoreOverrideCursor()
       self._error('Save car mod', f'{exc}\n\n{traceback.format_exc()}')

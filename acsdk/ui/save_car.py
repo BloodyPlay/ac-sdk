@@ -7,7 +7,7 @@ import os
 from PySide6 import QtCore, QtWidgets
 from PySide6.QtCore import Qt
 
-from .. import carfolder
+from .. import carfolder, universal
 
 
 class SaveCarDialog(QtWidgets.QDialog):
@@ -59,8 +59,8 @@ class SaveCarDialog(QtWidgets.QDialog):
                                          'collider, shadows), fitted to this '
                                          'model')
     self.donor = QtWidgets.QLineEdit('')
-    self.use_donor.setChecked(not getattr(project, 'saved', False))
-    self.donor.setPlaceholderText('Empty: clean built-in base. Or a car '
+    self._new_target = None
+    self.donor.setPlaceholderText('Empty: universal clean base. Or a car '
                                   'folder (data/ or data.acd)')
     b_donor = QtWidgets.QPushButton('Browse…')
     b_donor.clicked.connect(self._pick_donor)
@@ -97,7 +97,11 @@ class SaveCarDialog(QtWidgets.QDialog):
   def _update(self, *_):
     dest = self.destination()
     self.dest_label.setText(dest)
-    exists = os.path.isdir(dest)
+    exists = not universal.is_new(dest)
+    if self._new_target != (not exists):
+      self._new_target = not exists
+      with QtCore.QSignalBlocker(self.use_donor):
+        self.use_donor.setChecked(self._new_target)
     existing_model = carfolder.lods_model(dest) if exists else None
     if not self.model_file.isModified():
       self.model_file.setText(existing_model or
@@ -111,8 +115,8 @@ class SaveCarDialog(QtWidgets.QDialog):
                    'into it (the old .kn5 is kept as .kn5.bak), lods.ini is '
                    'pointed at it, and its physics, UI and skins are kept.')
     else:
-      notes.append('A new car folder is created with data, ui, skins, '
-                   'texture, animations, extension and sfx folders.')
+      notes.append('Leave Donor car empty for automatic wheel repair, '
+                   'fitted physics, cameras, collider and reference sound.')
     if not self.use_donor.isChecked() and not exists:
       notes.append('⚠ Without a base the game crashes when loading the car '
                    '(no physics). Tick "Build the car base" (empty donor = '

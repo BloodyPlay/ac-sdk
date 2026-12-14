@@ -479,7 +479,7 @@ def fix_ui_car(path, name):
 # ---------------------------------------------------------------------------
 
 def build_base(model, car_dir, donor_dir=None, model_file=None,
-               car_name=None):
+               car_name=None, *, reference=None):
   """Rebuilds car_dir/data from the donor (None: the built-in clean base),
   fitted to the model.
 
@@ -497,6 +497,9 @@ def build_base(model, car_dir, donor_dir=None, model_file=None,
       car_name = car_id
   if donor_dir:
     files, source = read_donor(donor_dir)
+  elif reference is not None:
+    files, _ = read_donor(reference)
+    source = 'Universal clean base'
   else:
     from . import cleanbase
     files, source = cleanbase.files(), 'built-in clean base'
