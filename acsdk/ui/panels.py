@@ -93,6 +93,7 @@ class NodePanel(QtWidgets.QWidget):
     mat_row = QtWidgets.QHBoxLayout()
     self.material = QtWidgets.QComboBox()
     self.material.currentIndexChanged.connect(self._material_changed)
+    make_searchable(self.material)
     self.mat_btn = QtWidgets.QPushButton('Edit')
     self.mat_btn.clicked.connect(
       lambda: self.edit_material.emit(self.material.currentIndex()))
@@ -378,6 +379,43 @@ def add_opacity_slider(dialog):
   if main is not None:
     main.insertWidget(max(main.count() - 1, 0), row)
   return slider
+
+
+def make_searchable(combo, placeholder='Type to search…'):
+  """Lets a combo box be searched by typing: a popup lists the items whose
+  text contains what was typed (any case, anywhere in the name). Picking
+  one selects it and emits `activated` as a click in the list would; text
+  that matches nothing is put back. The full list still opens from the
+  arrow."""
+  combo.setEditable(True)
+  combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+  completer = QtWidgets.QCompleter(combo.model(), combo)
+  completer.setCaseSensitivity(Qt.CaseInsensitive)
+  completer.setFilterMode(Qt.MatchContains)
+  completer.setCompletionMode(QtWidgets.QCompleter.PopupCompletion)
+  completer.setMaxVisibleItems(20)
+  combo.setCompleter(completer)
+  edit = combo.lineEdit()
+  edit.setPlaceholderText(combo.placeholderText() or placeholder)
+  edit.setClearButtonEnabled(True)
+
+  def chosen(text):
+    row = combo.findText(text, Qt.MatchFixedString)
+    if row < 0:
+      return
+    if row != combo.currentIndex():
+      combo.setCurrentIndex(row)
+    combo.activated.emit(row)
+
+  def restore():
+    row = combo.currentIndex()
+    current = combo.itemText(row) if row >= 0 else ''
+    if edit.text() != current:
+      with QtCore.QSignalBlocker(edit):
+        edit.setText(current)
+  completer.activated[str].connect(chosen)
+  edit.editingFinished.connect(restore)
+  return completer
 
 
 DARK_VALUE = 48     # HSV value (0-255) below which a colour reads as black

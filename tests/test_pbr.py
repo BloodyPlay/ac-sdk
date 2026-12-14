@@ -88,3 +88,28 @@ def test_panel_simple_controls():
   assert panel.simple['roughness'].isEnabled()
   panel.deleteLater()
   app.processEvents()
+
+
+def test_searchable_material_combo():
+  pytest.importorskip('PySide6')
+  from PySide6 import QtWidgets
+  from acsdk.ui.panels import make_searchable
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+  combo = QtWidgets.QComboBox()
+  combo.addItems(['CarPaint  (ksPerPixelMultiMap)', 'Glass Windshield  (ksPerPixelSimpleRefl)',
+                  'Glass Windshield Texture  (ksPerPixelSimpleRefl)', 'Chrome  (ksPerPixelReflection)'])
+  combo.setCurrentIndex(0)
+  completer = make_searchable(combo)
+  picked = []
+  combo.activated.connect(picked.append)
+  completer.setCompletionPrefix('texture')            # typed, any case, mid-name
+  assert completer.completionCount() == 1
+  completer.setCompletionPrefix('glass')
+  assert completer.completionCount() == 2
+  completer.activated[str].emit('Glass Windshield Texture  (ksPerPixelSimpleRefl)')
+  assert combo.currentIndex() == 2 and picked == [2]
+  combo.lineEdit().setText('nothing like this')
+  combo.lineEdit().editingFinished.emit()
+  assert combo.lineEdit().text() == 'Glass Windshield Texture  (ksPerPixelSimpleRefl)'
+  combo.deleteLater()
+  app.processEvents()

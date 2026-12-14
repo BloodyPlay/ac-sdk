@@ -12,6 +12,7 @@ from PySide6.QtCore import Qt
 
 from .. import (__version__, carbase, carcheck, carfolder, carphysics, convert, fbx,
                kn5, project, viewer)
+from . import panels
 from .panels import MaterialPanel, NodePanel, TexturePanel
 
 APP = 'ac-sdk'
@@ -480,6 +481,7 @@ class Editor(QtWidgets.QMainWindow):
     self.pick_material.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
                                      QtWidgets.QSizePolicy.Fixed)
     self.pick_material.activated.connect(self._assign_material)
+    panels.make_searchable(self.pick_material)
     self.pick_material.setToolTip('Assign to all selected meshes. Ctrl+click to toggle a mesh.')
     row.addWidget(self.pick_material, 1)
     bar.addLayout(row)
@@ -503,6 +505,7 @@ class Editor(QtWidgets.QMainWindow):
     self.multi_material.setModel(self.pick_material.model())
     self.multi_material.setPlaceholderText('Mixed materials')
     self.multi_material.activated.connect(self._assign_material)
+    panels.make_searchable(self.multi_material)
     multi.addWidget(self.multi_material)
     self.multi_edit = QtWidgets.QPushButton('Edit')
     self.multi_edit.clicked.connect(
