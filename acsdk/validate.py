@@ -59,6 +59,17 @@ def validate(model: kn5.KN5, profile: str = 'generic') -> list[Issue]:
       issues.append(Issue('warning', f'Unknown shader {mat.shader}', mat.name))
     if not mat.texture('txDiffuse'):
       issues.append(Issue('warning', 'Missing txDiffuse', mat.name))
+    from .convert import missing_neutral_samplers, missing_samplers
+    lacking = missing_samplers(mat)
+    filled = missing_neutral_samplers(mat)
+    if filled:
+      issues.append(Issue('info', f'{mat.shader} reads {", ".join(filled)}, '
+                          'which this material lacks: Save/Export adds a '
+                          'neutral one.', mat.name))
+    if 'txMaps' in lacking and 'txMaps' not in filled:
+      issues.append(Issue('warning', f'{mat.shader} without txMaps: no '
+                          'specular or reflections in the game (shown so). Add '
+                          'a txMaps texture if it should shine.', mat.name))
     for sampler in mat.samplers:
       if sampler.texture and model.texture(sampler.texture) is None:
         issues.append(Issue('error', f'{sampler.name} references missing texture '

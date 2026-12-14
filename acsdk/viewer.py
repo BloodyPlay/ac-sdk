@@ -23,7 +23,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
-from . import kn5
+from . import convert, kn5
 
 MAX_TEXTURE_SIZE = 2048
 SHADOW_SIZE = 2048
@@ -367,6 +367,7 @@ uniform sampler2D uDetail;
 uniform bool uUseDetail;
 uniform float uDetailScale, uSunSpec, uSunExp, uCutoff;
 uniform bool uHasDiffuse, uHasNormal, uHasMaps;
+uniform float uMapsDefault;
 uniform bool uAlphaTest, uBlend, uHighlight, uShadows, uGround, uLit;
 uniform vec4 uBaseColor;
 uniform float uKsAmbient, uKsDiffuse, uKsSpecular, uKsSpecularExp;
@@ -424,7 +425,7 @@ void main() {
     fragColor = vec4(flatColor, 1.0);
     return;
   }
-  vec4 maps = uHasMaps ? texture(uMaps, vUv) : vec4(1.0);
+  vec4 maps = uHasMaps ? texture(uMaps, vUv) : vec4(uMapsDefault);
   vec3 l = uSunDir;
   vec3 h = normalize(l + v);
   float ndl = max(dot(n, l), 0.0);
@@ -996,6 +997,7 @@ class ModelView(QOpenGLWidget):
                                           and normal in self._gl_textures))
     GL.glUniform1i(loc('uHasMaps'), int(self._bind(GL, 2, maps)
                                         and maps in self._gl_textures))
+    GL.glUniform1f(loc('uMapsDefault'), convert.maps_default(m))
     detail = tex_name('txDetail') if self.use_textures else None
     enabled = detail in self._gl_textures and _prop(m, 'useDetail', 0) > 0.5
     if enabled:

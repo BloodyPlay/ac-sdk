@@ -332,6 +332,12 @@ def prepare_export(model, *, car=False, fit=False):
   to it (carcheck.pivot_plan); sideways offsets up to 20 mm are kept. Building a base
   requests full centring and validation, including the cockpit.
   """
+  model, sampler_notes = convert.fill_neutral_samplers(model)
+  model, notes = _prepare_wheels_for_export(model, car=car, fit=fit)
+  return model, sampler_notes + notes
+
+
+def _prepare_wheels_for_export(model, *, car=False, fit=False):
   from copy import deepcopy
   names = {f'WHEEL_{c}' for c in carcheck.CORNERS}
   if not (car or fit):

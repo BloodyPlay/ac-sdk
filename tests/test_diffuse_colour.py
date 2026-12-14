@@ -63,3 +63,40 @@ def test_preview_decodes_each_new_colour():
     convert.set_diffuse_colour(model, mat, rgba)
     _w, _h, pixels = viewer._decode_cached(tex)
     assert tuple(np.frombuffer(bytes(pixels), np.uint8)[:4]) == rgba
+
+
+def test_missing_samplers_on_export_match_the_viewport():
+  from acsdk import carbase, validate
+  paint = kn5.Material('CarPaint', shader='ksPerPixelMultiMap',
+                       properties=[kn5.MaterialProperty('isAdditive', 1.0)])
+  tyre = kn5.Material('Tire', shader='ksPerPixelMultiMap',
+                      properties=[kn5.MaterialProperty('isAdditive', 0.0)])
+  model = kn5.KN5(materials=[paint, tyre, kn5.Material('Plain')],
+                  root=kn5.Node(kn5.NODE, 'root'))
+  convert.set_diffuse_colour(model, paint, (10, 200, 30, 255))
+  # Viewport: paint shines (export adds white maps), the tyre is matte like
+  # the game with nothing bound, shaders without txMaps are unaffected.
+  assert convert.maps_default(paint) == 1.0
+  assert convert.maps_default(tyre) == 0.0
+  assert convert.maps_default(model.materials[2]) == 1.0
+  issues = {(i.target, i.level) for i in validate.validate(model)}
+  assert ('Tire', 'warning') in issues and ('CarPaint', 'info') in issues
+  assert ('CarPaint', 'warning') not in issues
+  out, notes = carbase.prepare_export(model)
+  assert out is not model and len(notes) == 2
+  assert paint.texture('txMaps') is None              # caller untouched
+  mat, tyre_out = out.materials[0], out.materials[1]
+  assert {s.name: s.slot for s in mat.samplers} == \
+    {'txDiffuse': 0, 'txNormal': 1, 'txMaps': 2}
+  assert tyre_out.texture('txNormal') and tyre_out.texture('txMaps') is None
+  for name, rgba in (('txNormal', (128, 128, 255, 255)),
+                     ('txMaps', (255, 255, 255, 255))):
+    data = out.texture(mat.texture(name)).data
+    with Image.open(BytesIO(data)) as im:
+      assert im.convert('RGBA').getpixel((1, 1)) == rgba
+  saved = kn5.read(kn5.write(out))
+  assert saved.materials[0].texture('txMaps') == 'sdk_neutral_maps.dds'
+  # After export the viewport shows the same: maps bound for paint, tyre 0
+  assert convert.maps_default(saved.materials[1]) == 0.0
+  again, notes = carbase.prepare_export(saved)
+  assert again is saved and notes == []

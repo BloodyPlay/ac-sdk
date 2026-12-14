@@ -185,6 +185,87 @@ def set_diffuse_colour(model, material, rgba):
   return tex
 
 
+# Samplers the game leaves unbound when a material lacks them: the shader then
+# reads 0. A missing txNormal bends the lighting, so export always binds a flat
+# one. A missing txMaps means no specular, gloss or reflections (matte): that
+# is kept for ordinary materials (a tyre or fabric must not start to shine) and
+# shown so in the viewport, but car paint (isAdditive = 1) gets a white txMaps,
+# so its shine comes from the material values as in the viewport.
+NEUTRAL_SAMPLERS = {
+  'txNormal': ('sdk_flat_normal.dds', (128, 128, 255, 255)),
+  'txMaps': ('sdk_neutral_maps.dds', (255, 255, 255, 255)),
+}
+
+
+def is_car_paint(material):
+  p = material.prop('isAdditive')
+  return p is not None and p.a > 0.5
+
+
+def missing_samplers(material):
+  """Samplers the material's shader reads that the material does not have."""
+  from . import shaders
+  preset = shaders.PRESETS.get(material.shader)
+  if not preset:
+    return []
+  return [n for n in preset['samplers']
+          if n in NEUTRAL_SAMPLERS and not material.texture(n)]
+
+
+def missing_neutral_samplers(material):
+  """Of missing_samplers(), the ones export fills with a neutral texture."""
+  return [n for n in missing_samplers(material)
+          if n != 'txMaps' or is_car_paint(material)]
+
+
+def maps_default(material):
+  """What the viewport uses for txMaps when the material has none: 1 where
+  the shader does not read txMaps or export adds a white one, else 0 (the
+  game's unbound texture)."""
+  if material is None or 'txMaps' not in missing_samplers(material):
+    return 1.0
+  return 1.0 if is_car_paint(material) else 0.0
+
+
+def fill_neutral_samplers(model):
+  """Returns (model, notes). When a material lacks txNormal/txMaps its shader
+  needs, returns a copy (materials and texture list copied, nodes shared)
+  with neutral textures bound; otherwise the model itself."""
+  import copy
+  import dataclasses
+  import io
+  from PIL import Image
+  from . import shaders
+  todo = [(i, missing_neutral_samplers(m)) for i, m in enumerate(model.materials)]
+  todo = [(i, names) for i, names in todo if names]
+  if not todo:
+    return model, []
+  out = dataclasses.replace(model, materials=list(model.materials),
+                            textures=list(model.textures))
+  notes = []
+  for i, names in todo:
+    mat = copy.deepcopy(out.materials[i])
+    order = shaders.PRESETS[mat.shader]['samplers']
+    for name in names:
+      tex_name, rgba = NEUTRAL_SAMPLERS[name]
+      if out.texture(tex_name) is None:
+        buf = io.BytesIO()
+        Image.new('RGBA', (4, 4), rgba).save(buf, 'DDS')
+        out.textures.append(kn5.Texture(tex_name, buf.getvalue()))
+      used = {s.slot for s in mat.samplers}
+      slot = order.index(name)
+      while slot in used:
+        slot += 1
+      mat.samplers.append(kn5.Sampler(name, slot, tex_name))
+    out.materials[i] = mat
+    what = ' and '.join({'txNormal': 'a flat txNormal',
+                         'txMaps': 'a white txMaps (paint shine from the '
+                                   'material values)'}[n] for n in names)
+    notes.append(f'{mat.name}: added {what}; {mat.shader} reads them and the '
+                 'game would leave them empty')
+  return out, notes
+
+
 PLACEHOLDER_MATERIAL = 'ACSDK_PLACEHOLDER'
 
 
