@@ -76,11 +76,14 @@ _TEX_CACHE = {}
 
 
 def _decode_cached(tex):
-  key = (tex.name.lower(), id(tex.data), len(tex.data))
+  # Key on the bytes themselves: id() of a freed buffer is reused, so an edited
+  # colour texture of the same size used to show the previous colour.
+  data = bytes(tex.data)
+  key = (tex.name.lower(), data)
   if key not in _TEX_CACHE:
     if len(_TEX_CACHE) > 512:
       _TEX_CACHE.clear()
-    _TEX_CACHE[key] = decode_texture(tex.data)
+    _TEX_CACHE[key] = decode_texture(data)
   return _TEX_CACHE[key]
 
 

@@ -1,4 +1,5 @@
 from io import BytesIO
+import numpy as np
 
 from PIL import Image
 import pytest
@@ -50,3 +51,15 @@ def test_checker_can_be_replaced():
   convert.set_diffuse_colour(model, mat, (2, 3, 4, 255))
   assert convert.diffuse_colour(model, mat) == (2, 3, 4, 255)
   assert tex.data == convert.checker_dds()
+
+
+def test_preview_decodes_each_new_colour():
+  from acsdk import viewer
+  mat = kn5.Material('CarPaint')
+  model = kn5.KN5(materials=[mat], root=kn5.Node(kn5.NODE, 'root'))
+  tex = convert.set_diffuse_colour(model, mat, (255, 0, 220, 255))
+  for rgba in ((135, 255, 92, 255), (255, 0, 220, 255), (10, 20, 30, 255)):
+    # Same name and size each time; the old buffer is freed before decoding.
+    convert.set_diffuse_colour(model, mat, rgba)
+    _w, _h, pixels = viewer._decode_cached(tex)
+    assert tuple(np.frombuffer(bytes(pixels), np.uint8)[:4]) == rgba
