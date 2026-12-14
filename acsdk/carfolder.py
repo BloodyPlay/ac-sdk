@@ -176,6 +176,36 @@ def staged_export(model, path):
       os.unlink(stage.name)
 
 
+BACKUPS_KEPT = 3     # timestamped KN5 backups Export keeps by default
+
+
+def prune_backups(path, keep=BACKUPS_KEPT):
+  """Deletes all but the newest `keep` timestamped backups of `path`
+  (<name>.kn5.YYYYMMDD_HHMMSS_ffffff.bak, made by staged_export). keep <= 0
+  keeps them all. The plain <name>.kn5.bak (the original from before the SDK)
+  and any other file are never touched. Returns (removed, failed) paths."""
+  if keep is None or keep <= 0:
+    return [], []
+  folder = os.path.dirname(os.path.abspath(path))
+  pattern = re.compile(re.escape(os.path.basename(path)) +
+                       r'\.(\d{8}_\d{6}_\d{6})\.bak', re.I)
+  try:
+    names = os.listdir(folder)
+  except OSError:
+    return [], []
+  found = sorted(((m.group(1), n) for n in names
+                  if (m := pattern.fullmatch(n))), reverse=True)
+  removed, failed = [], []
+  for _stamp, name in found[keep:]:
+    full = os.path.join(folder, name)
+    try:
+      os.unlink(full)
+      removed.append(full)
+    except OSError:
+      failed.append(full)
+  return removed, failed
+
+
 def find_model(folder):
   """Best guess of the main .kn5 of a car folder."""
   name = lods_model(folder)

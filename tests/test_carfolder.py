@@ -112,3 +112,26 @@ def test_staged_export(tmp_path, monkeypatch):
   assert path.read_bytes() == b'original'
   assert len(list(tmp_path.glob('*.bak'))) == 2
   assert not list(tmp_path.glob('*.tmp'))
+
+
+def test_prune_backups_keeps_newest_and_the_original(tmp_path):
+  path = tmp_path / 'car.kn5'
+  path.write_bytes(b'model')
+  (tmp_path / 'car.kn5.bak').write_bytes(b'original')
+  (tmp_path / 'other.kn5.20260101_000000_000000.bak').write_bytes(b'x')
+  (tmp_path / 'car.kn5.20261214_bad.bak').write_bytes(b'x')
+  stamps = ['20261214_123718_643658', '20261214_124152_844249',
+            '20261214_131045_614799', '20261214_140715_475114',
+            '20261214_141550_258061']
+  for st in stamps:
+    (tmp_path / f'car.kn5.{st}.bak').write_bytes(st.encode())
+  assert carfolder.prune_backups(path, 0) == ([], [])
+  removed, failed = carfolder.prune_backups(path, 3)
+  assert failed == []
+  assert sorted(os.path.basename(p) for p in removed) == \
+    [f'car.kn5.{st}.bak' for st in stamps[:2]]
+  left = sorted(p.name for p in tmp_path.iterdir())
+  assert left == sorted(['car.kn5', 'car.kn5.bak', 'car.kn5.20261214_bad.bak',
+                         'other.kn5.20260101_000000_000000.bak'] +
+                        [f'car.kn5.{st}.bak' for st in stamps[2:]])
+  assert carfolder.prune_backups(path, 3) == ([], [])

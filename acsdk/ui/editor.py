@@ -283,6 +283,9 @@ class Editor(QtWidgets.QMainWindow):
                             'triangle; off = draw both sides')
     self.a_cull.setCheckable(True)
     self.a_cull.setChecked(True)
+    self.a_backups = self._act('KN5 backups to keep…', self._set_backups_kept,
+                               None, 'How many timestamped KN5 backups Export '
+                               'keeps next to the model')
     self.a_save_car = self._act('Save car mod as…', self.save_car_as,
                                 'Ctrl+Shift+S',
                                 'Choose where the car folder is saved')
@@ -311,7 +314,7 @@ class Editor(QtWidgets.QMainWindow):
     m = mb.addMenu('&File')
     for a in (self.a_open_fbx, self.a_open_kn5, self.a_open_car, None,
               self.a_reimport, self.a_save, self.a_save_car, self.a_export,
-              None, self.a_quit):
+              self.a_backups, None, self.a_quit):
       m.addSeparator() if a is None else m.addAction(a)
     self.m_view = mb.addMenu('&View')
     for a in (self.a_fit, self.a_tex, self.a_lit, self.a_shadows,
@@ -1176,6 +1179,14 @@ class Editor(QtWidgets.QMainWindow):
         if backup:
           report.append(('info', f'KN5 backup: {backup}'))
         report.extend(self._repair_data(path))
+      keep = self._backups_kept()
+      removed, failed = carfolder.prune_backups(path, keep)
+      if removed:
+        report.append(('info', f'Removed {len(removed)} older KN5 backup(s), '
+                       f'keeping the newest {keep} (File > KN5 backups to '
+                       'keep): ' + ', '.join(os.path.basename(p) for p in removed)))
+      for p in failed:
+        report.append(('warning', f'Could not delete the old backup {p}'))
     except carbase.BaseError as exc:
       QtWidgets.QMessageBox.warning(self, 'Export KN5', str(exc))
       return False
@@ -1794,6 +1805,22 @@ class Editor(QtWidgets.QMainWindow):
                      [self._driver_note] if self._driver_note else [])
       else:
         w.hide()
+
+  def _backups_kept(self):
+    try:
+      return int(self.settings.value('kn5_backups_kept',
+                                     carfolder.BACKUPS_KEPT))
+    except (TypeError, ValueError):
+      return carfolder.BACKUPS_KEPT
+
+  def _set_backups_kept(self):
+    value, ok = QtWidgets.QInputDialog.getInt(
+      self, 'KN5 backups to keep',
+      'Export KN5 keeps this many timestamped backups (model.kn5.<date>.bak)\n'
+      'and deletes older ones. The original model.kn5.bak is always kept.\n'
+      '0 = keep all.', self._backups_kept(), 0, 100)
+    if ok:
+      self.settings.setValue('kn5_backups_kept', value)
 
   def _toggle_cull(self, on):
     self.view.cull_back = on
