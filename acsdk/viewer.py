@@ -483,7 +483,7 @@ class ModelView(QOpenGLWidget):
   """Orbit camera: left drag rotates, right/middle drag pans, wheel zooms,
   double-click centres on the point under the cursor, F frames the model."""
 
-  mesh_clicked = QtCore.Signal(object)
+  mesh_clicked = QtCore.Signal(object, bool)
 
   SUN = np.array([0.62, 0.58, 0.52]) / np.linalg.norm([0.62, 0.58, 0.52])
 
@@ -1007,7 +1007,7 @@ class ModelView(QOpenGLWidget):
     self._last = None
     if start is not None and e.button() == Qt.LeftButton and (
         e.position() - start).manhattanLength() < QtWidgets.QApplication.startDragDistance():
-      self.mesh_clicked.emit(self._pick(e.position()))
+      self.mesh_clicked.emit(self._pick(e.position()), bool(e.modifiers() & Qt.ControlModifier))
 
   def mouseMoveEvent(self, e):
     if self._last is None:

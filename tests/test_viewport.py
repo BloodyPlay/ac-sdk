@@ -59,6 +59,35 @@ def test_viewport_material(tmp_path):
     view.set_visible(1, False)
     QTest.mouseClick(view, Qt.LeftButton, pos=center)
     assert view.selected == {0}
+    # Reopen an already-current material after returning to the mesh.
+    for _ in range(2):
+      QTest.mouseClick(editor.node_panel.mat_btn, Qt.LeftButton)
+      assert editor.props.currentWidget() is editor.mat_panel
+      assert editor.mat_panel.material is model.materials[0]
+      QTest.mouseClick(view, Qt.LeftButton, pos=center)
+    view.set_visible(1, True)
+    QTest.mouseClick(view, Qt.LeftButton, Qt.ControlModifier, center)
+    assert view.selected == {0, 1}
+    assert editor.pick_material.currentIndex() == -1
+    assert editor.multi_material.currentIndex() == -1
+    assert not editor.multi_edit.isEnabled()
+    QTest.mouseClick(view, Qt.LeftButton, Qt.ControlModifier, center)
+    assert view.selected == {0}
+    QTest.mouseClick(view, Qt.LeftButton, Qt.ControlModifier, center)
+    editor.pick_material.setCurrentIndex(1)
+    editor.pick_material.activated.emit(1)
+    assert editor.multi_material.currentIndex() == 1
+    assert editor.multi_edit.isEnabled()
+    assert view.selected == {0, 1}
+    assert all(it.text(1) == 'blue' for it in editor.tree.selectedItems())
+    assert editor.save()
+    assert [n.material for n, _, _ in kn5.read(path).meshes()] == [1, 1]
+    editor.multi_material.setCurrentIndex(0)
+    editor.multi_material.activated.emit(0)
+    assert editor.pick_material.currentIndex() == 0
+    assert rear.material == front.material == 0
+    QTest.mouseClick(view, Qt.LeftButton, Qt.ControlModifier, center)
+    assert view.selected == {0}
     QTest.mousePress(view, Qt.LeftButton, pos=center)
     QTest.mouseMove(view, QtCore.QPoint(3, 3))
     QTest.mouseRelease(view, Qt.LeftButton, pos=QtCore.QPoint(3, 3))

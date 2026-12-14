@@ -423,12 +423,12 @@ class Editor(QtWidgets.QMainWindow):
     row = QtWidgets.QHBoxLayout()
     row.addWidget(QtWidgets.QLabel('Material'))
     self.pick_material = QtWidgets.QComboBox()
-    self.pick_material.setModel(self.node_panel.material.model())
+    self.pick_material.setPlaceholderText("Mixed materials")
     self.pick_material.setMinimumWidth(0)
     self.pick_material.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
                                      QtWidgets.QSizePolicy.Fixed)
-    self.pick_material.activated.connect(self.node_panel.material.setCurrentIndex)
-    self.node_panel.material.currentIndexChanged.connect(self.pick_material.setCurrentIndex)
+    self.pick_material.activated.connect(self._assign_material)
+    self.pick_material.setToolTip('Assign to all selected meshes. Ctrl+click to toggle a mesh.')
     row.addWidget(self.pick_material, 1)
     bar.addLayout(row)
     self.pick_bar.hide()
@@ -440,7 +440,22 @@ class Editor(QtWidgets.QMainWindow):
     self.props_empty.setAlignment(Qt.AlignCenter)
     self.props_empty.setWordWrap(True)
     self.props_empty.setStyleSheet('color: palette(placeholder-text);')
-    for wdg in (self.props_empty, self.node_panel, self.mat_panel,
+    self.multi_panel = QtWidgets.QWidget()
+    multi = QtWidgets.QVBoxLayout(self.multi_panel)
+    self.multi_title = QtWidgets.QLabel()
+    multi.addWidget(self.multi_title)
+    multi.addWidget(QtWidgets.QLabel('Material for all selected meshes'))
+    self.multi_material = QtWidgets.QComboBox()
+    self.multi_material.setModel(self.pick_material.model())
+    self.multi_material.setPlaceholderText('Mixed materials')
+    self.multi_material.activated.connect(self._assign_material)
+    multi.addWidget(self.multi_material)
+    self.multi_edit = QtWidgets.QPushButton('Edit')
+    self.multi_edit.clicked.connect(
+      lambda: self._open_material(self.multi_material.currentIndex()))
+    multi.addWidget(self.multi_edit)
+    multi.addStretch()
+    for wdg in (self.props_empty, self.multi_panel, self.node_panel, self.mat_panel,
                 self.tex_panel):
       self.props.addWidget(wdg)
     scroll = QtWidgets.QScrollArea()
@@ -1073,30 +1088,62 @@ class Editor(QtWidgets.QMainWindow):
   def _selected_nodes(self):
     return [it.data(0, ROLE_OBJ) for it in self.tree.selectedItems()]
 
-  def _viewport_clicked(self, node):
+  def _viewport_clicked(self, node, toggle=False):
     if node is None:
-      self.tree.clearSelection()
-      self.view.set_selected(set())
-      self.pick_bar.hide()
-      self.props.setCurrentWidget(self.props_empty)
+      if not toggle:
+        self.tree.clearSelection()
+        self._tree_selected()
+      return
+    item = self._node_items.get(id(node))
+    if item is None:
       return
     self.tree_filter.clear()
     self.d_scene.show()
+    self.d_scene.raise_()
     self.d_props.show()
     self.d_props.raise_()
     with QtCore.QSignalBlocker(self.tree):
-      self.tree.clearSelection()
-      self._select_node(node)
-      self.tree.currentItem().setSelected(True)
+      if not toggle:
+        self.tree.clearSelection()
+      self.tree.setCurrentItem(item, 0, QtCore.QItemSelectionModel.NoUpdate)
+      item.setSelected(not item.isSelected())
+      self.tree.scrollToItem(item)
     self._tree_selected()
 
-  def _show_mesh_material(self, node):
+  def _show_mesh_material(self, nodes):
+    title = nodes[0].name if len(nodes) == 1 else f'{len(nodes)} meshes selected'
     self.pick_name.setText(self.pick_name.fontMetrics().elidedText(
-      node.name, Qt.ElideMiddle, 268))
-    self.pick_name.setToolTip(node.name)
-    self.pick_material.setCurrentIndex(node.material)
+      title, Qt.ElideMiddle, 268))
+    self.pick_name.setToolTip(title)
+    self.multi_title.setText(title)
+    self.pick_material.clear()
+    self.pick_material.addItems([f'{m.name}  ({m.shader})' for m in self.model.materials])
+    indices = {n.material for n in nodes}
+    self._sync_material(indices.pop() if len(indices) == 1 else -1)
     self.pick_bar.adjustSize()
     self.pick_bar.show()
+
+  def _sync_material(self, index):
+    self.pick_material.setCurrentIndex(index)
+    self.multi_material.setCurrentIndex(index)
+    self.multi_edit.setEnabled(self.multi_material.currentIndex() >= 0)
+
+  def _assign_material(self, index):
+    nodes = self._selected_nodes()
+    if not nodes or not all(n.is_mesh for n in nodes) or not 0 <= index < len(self.model.materials):
+      return
+    if len(nodes) == 1:
+      self.node_panel.material.setCurrentIndex(index)
+      return
+    self._sync_material(index)
+    if all(n.material == index for n in nodes):
+      return
+    for node in nodes:
+      node.material = index
+      self._node_items[id(node)].setText(1, self.model.materials[index].name)
+    self._set_dirty(True)
+    self._refresh_timer.start()
+    self._issues_timer.start()
 
   def _tree_selected(self):
     self.pick_bar.hide()
@@ -1111,15 +1158,21 @@ class Editor(QtWidgets.QMainWindow):
       self.node_panel.show_node(nodes[0], self.model)
       self.props.setCurrentWidget(self.node_panel)
       if nodes[0].is_mesh:
-        self._show_mesh_material(nodes[0])
+        self._show_mesh_material(nodes)
+    elif nodes and all(n.is_mesh for n in nodes):
+      self._show_mesh_material(nodes)
+      self.props.setCurrentWidget(self.multi_panel)
     elif nodes:
       self.props_empty.setText(f'{len(nodes)} nodes selected')
+      self.props.setCurrentWidget(self.props_empty)
+    else:
+      self.props_empty.setText('Select something in the scene, materials or textures.')
       self.props.setCurrentWidget(self.props_empty)
 
   def _node_changed(self, kind):
     node = self.node_panel.node
     if node.is_mesh and kind == 'name':
-      self._show_mesh_material(node)
+      self._show_mesh_material([node])
     it = self._node_items.get(id(node))
     if it is not None:
       it.setText(0, node.name)
@@ -1129,6 +1182,7 @@ class Editor(QtWidgets.QMainWindow):
         QtGui.QColor(130, 130, 130) if node.is_mesh and not node.visible
         else self.palette().color(QtGui.QPalette.Text)))
     if kind == 'material':
+      self._sync_material(node.material)
       self._refresh_timer.start()
     self._set_dirty(True)
     self._issues_timer.start()
@@ -1162,8 +1216,14 @@ class Editor(QtWidgets.QMainWindow):
 
   def _open_material(self, idx):
     if 0 <= idx < len(self.model.materials):
+      self.d_mats.show()
       self.d_mats.raise_()
-      self.mat_list.setCurrentRow(idx)
+      self.d_props.show()
+      self.d_props.raise_()
+      # Edit must reopen Properties even when this row is already current.
+      with QtCore.QSignalBlocker(self.mat_list):
+        self.mat_list.setCurrentRow(idx)
+      self._material_selected()
 
   def _material_changed(self, kind):
     m = self.mat_panel.material
