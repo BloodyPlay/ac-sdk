@@ -25,6 +25,7 @@ def test_wheel_repair_before_write(tmp_path, monkeypatch, export):
   nodes['SUSP_LF'].children.append(tyre)
   convert.set_diffuse_colour(model, model.materials[0], (213, 255, 3, 255))
   kn5.write(model, source)
+  (tmp_path / 'data').mkdir()
   warnings = []
   monkeypatch.setattr(QtWidgets.QFileDialog, 'getSaveFileName',
                       lambda *args: (str(target), ''))
@@ -36,6 +37,8 @@ def test_wheel_repair_before_write(tmp_path, monkeypatch, export):
     editor._set_model(model, str(source), 'kn5', set())
     write()
     assert not warnings
+    assert (tmp_path / 'data/power.lut').exists()
+    assert (tmp_path / 'data/tyres.ini').exists()
     saved = kn5.read(target)
     assert carcheck.analyze(saved).slot('WHEEL_LF').meshes
     assert carcheck.prepare_wheels(saved) == []

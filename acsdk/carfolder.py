@@ -281,7 +281,7 @@ class CarProject:
     write_lods(self.work_dir, self.model_file)
     return path
 
-  def save_to(self, dest, model: kn5.KN5, model_file=None):
+  def save_to(self, dest, model: kn5.KN5, model_file=None, *, before_write=None):
     """Copies the working folder to `dest` (merging into an existing car
     folder without deleting anything), writes the model there, and makes
     `dest` the working folder."""
@@ -307,10 +307,14 @@ class CarProject:
           if os.path.exists(d) and rel == 'data' and f == 'lods.ini':
             continue          # updated below, keeping its other sections
           shutil.copy2(s, d)
+      if before_write is not None:
+        before_write(os.path.join(dest, self.model_file))
       old = self.work_dir
       self.work_dir = dest
       if old.startswith(os.path.join(tempfile.gettempdir(), 'ac-sdk')):
         shutil.rmtree(os.path.dirname(old), ignore_errors=True)
+    elif before_write is not None:
+      before_write(self.model_path)
     self.saved = True
     self.make_structure()
     return self.write_model(model)

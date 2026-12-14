@@ -764,6 +764,17 @@ class Editor(QtWidgets.QMainWindow):
                       self.imported_textures, keep_camera=True)
       self._set_dirty(True)
 
+  def _repair_data(self, path, *, car=False):
+    from .. import datarepair
+    report = datarepair.repair(self.model, path, car=car)
+    self.import_notes = [item for item in self.import_notes
+                         if not item[1].startswith('[data] ')]
+    self.import_notes.extend((level, '[data] ' + text, '') for level, text in report)
+    self._refresh_issues()
+    if report:
+      self.d_issues.show()
+      self.d_issues.raise_()
+
   def save(self):
     if not self.model:
       return False
@@ -774,12 +785,14 @@ class Editor(QtWidgets.QMainWindow):
             return False
         elif self.car is not None:
           self._prepare_car_output(car=True)
+          self._repair_data(self.car.model_path, car=True)
           self.car.write_model(self.model)
         self._save_fbx_settings()
         where = self.car.work_dir if self.car else self.source
         self.statusBar().showMessage(f'Saved to {where}', 8000)
       else:
         self._prepare_car_output()
+        self._repair_data(self.source)
         bak = self.source + '.bak'
         if not os.path.exists(bak):
           shutil.copy2(self.source, bak)
@@ -793,6 +806,7 @@ class Editor(QtWidgets.QMainWindow):
     except Exception as exc:
       self._error('Save', f'{exc}\n\n{traceback.format_exc()}')
       return False
+    self._check_car_health()
     self._set_dirty(False)
     return True
 
@@ -836,11 +850,14 @@ class Editor(QtWidgets.QMainWindow):
         self._prepare_car_output(car=True, fit=o['donor'] is not None)
         if not self.car.saved:
           self._fill_ui_car(o)
-        path = self.car.save_to(o['dest'], self.model, o['model_file'])
+        check_data = o['donor'] is None and not universal.is_new(o['dest'])
+        path = self.car.save_to(o['dest'], self.model, o['model_file'],
+                                before_write=self._repair_data if check_data else None)
         if o['donor'] is not None:
           base = carbase.build_base(self.model, self.car.work_dir,
                                     o['donor'] or None, self.car.model_file,
                                     o['name'] or None)
+          self._repair_data(path, car=True)
       self._write_preview()
     except carbase.BaseError as exc:
       QtWidgets.QApplication.restoreOverrideCursor()
@@ -1052,6 +1069,7 @@ class Editor(QtWidgets.QMainWindow):
       return
     try:
       self._prepare_car_output()
+      self._repair_data(path)
       kn5.write(self.model, path)
     except carbase.BaseError as exc:
       QtWidgets.QMessageBox.warning(self, 'Export KN5', str(exc))
@@ -1059,6 +1077,7 @@ class Editor(QtWidgets.QMainWindow):
     except Exception as exc:
       self._error('Export KN5', f'{exc}\n\n{traceback.format_exc()}')
       return
+    self._check_car_health()
     self.export_path = path
     if self.source_kind == 'fbx':
       self._set_dirty(True)  # export path is part of the settings

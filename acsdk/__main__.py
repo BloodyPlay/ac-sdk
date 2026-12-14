@@ -6,7 +6,7 @@ from pathlib import Path
 import struct
 import sys
 
-from . import carbase, convert, fbx, kn5, project
+from . import carbase, convert, datarepair, fbx, kn5, project
 from .validate import validate
 
 
@@ -70,6 +70,8 @@ def _run(args):
     model, fixes = carbase.prepare_export(model)
     for fix in fixes:
       print(fix, file=sys.stderr)
+    for level, msg in datarepair.repair(model, args.output):
+      print(f'{level}: {msg}', file=sys.stderr)
     kn5.write(model, args.output)
   return 0
 
