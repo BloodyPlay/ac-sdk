@@ -1,12 +1,10 @@
 """Create independent cars from a local clean reference, without its KN5."""
-from copy import deepcopy
 import json
-import math
 from pathlib import Path
 import shutil
 import tempfile
 
-from . import carbase, carcheck, carfolder, kn5
+from . import carbase, carfolder, kn5
 
 REFERENCE = Path(__file__).parent / 'universal_base'
 
@@ -39,19 +37,7 @@ def create(model, dest, model_file, name='', brand='', project=None):
   if (Path(model_file).name != model_file or not model_file.lower().endswith('.kn5')
       or model_file.lower() in ('collider.kn5', '.kn5') or ':' in model_file):
     raise carbase.BaseError('Choose a KN5 file name without a path.')
-  fitted = deepcopy(model)
-  notes = carcheck.prepare_wheels(fitted)
-  errors = [msg for level, msg in carbase.model_problems(fitted) if level == 'error']
-  if errors:
-    raise carbase.BaseError('\n'.join(errors))
-  report = carcheck.analyze(fitted)
-  for corner in carcheck.CORNERS:
-    dims = carcheck.wheel_dimensions(report.slot('WHEEL_' + corner))
-    if not dims or not all(math.isfinite(x) and x > 0 for x in dims):
-      raise carbase.BaseError(f'WHEEL_{corner}: invalid tyre diameter or width.')
-  if not all(x and math.isfinite(x) and x > 0 for x in
-             (report.wheelbase, report.front_track, report.rear_track)):
-    raise carbase.BaseError('Check wheelbase and track in Car structure.')
+  fitted, notes = carbase.prepare_export(model, fit=True)
 
   dest.parent.mkdir(parents=True, exist_ok=True)
   with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:

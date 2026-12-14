@@ -10,7 +10,7 @@ import traceback
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 
-from .. import (__version__, carcheck, carfolder, carphysics, convert, fbx,
+from .. import (__version__, carbase, carcheck, carfolder, carphysics, convert, fbx,
                kn5, project, viewer)
 from .panels import MaterialPanel, NodePanel, TexturePanel
 
@@ -724,6 +724,8 @@ class Editor(QtWidgets.QMainWindow):
   def _set_model(self, model, path, kind, imported, keep_camera=False):
     self.model = model
     self.source = path
+    if kind == 'kn5' and not keep_camera:
+      self.export_path = None
     self.source_kind = kind
     self.imported_textures = imported
     self._set_dirty(False)
@@ -751,6 +753,17 @@ class Editor(QtWidgets.QMainWindow):
     return {'import': {'up': up, 'scale': scale},
             'export_path': self.export_path}
 
+  def _prepare_car_output(self, *, car=False, fit=False):
+    if not car and self.car and self.car.saved:
+      main = carfolder.lods_model(self.car.work_dir)
+      car = bool(main and main.lower() == self.car.model_file.lower())
+    ready, notes = carbase.prepare_export(self.model, car=car, fit=fit)
+    if notes:
+      self.import_notes.extend(('info', text, '') for text in notes)
+      self._set_model(ready, self.source, self.source_kind,
+                      self.imported_textures, keep_camera=True)
+      self._set_dirty(True)
+
   def save(self):
     if not self.model:
       return False
@@ -760,11 +773,13 @@ class Editor(QtWidgets.QMainWindow):
           if not self.save_car_as():
             return False
         elif self.car is not None:
+          self._prepare_car_output(car=True)
           self.car.write_model(self.model)
         self._save_fbx_settings()
         where = self.car.work_dir if self.car else self.source
         self.statusBar().showMessage(f'Saved to {where}', 8000)
       else:
+        self._prepare_car_output()
         bak = self.source + '.bak'
         if not os.path.exists(bak):
           shutil.copy2(self.source, bak)
@@ -772,6 +787,9 @@ class Editor(QtWidgets.QMainWindow):
         self.statusBar().showMessage(
           f'Saved {os.path.basename(self.source)} (original kept as .bak)',
           6000)
+    except carbase.BaseError as exc:
+      QtWidgets.QMessageBox.warning(self, 'Save', str(exc))
+      return False
     except Exception as exc:
       self._error('Save', f'{exc}\n\n{traceback.format_exc()}')
       return False
@@ -796,7 +814,7 @@ class Editor(QtWidgets.QMainWindow):
     if self.car is None:
       stem = os.path.splitext(os.path.basename(self.source or 'car'))[0]
       self.car = carfolder.CarProject.create_temp(stem)
-    from .. import carbase, universal
+    from .. import universal
     from .save_car import SaveCarDialog
     stem = os.path.splitext(os.path.basename(self.source or ''))[0]
     dlg = SaveCarDialog(self, self.car, self.settings, display_name=stem)
@@ -815,6 +833,7 @@ class Editor(QtWidgets.QMainWindow):
         self._set_model(self.model, self.source, self.source_kind,
                         self.imported_textures, keep_camera=True)
       else:
+        self._prepare_car_output(car=True, fit=o['donor'] is not None)
         if not self.car.saved:
           self._fill_ui_car(o)
         path = self.car.save_to(o['dest'], self.model, o['model_file'])
@@ -849,7 +868,6 @@ class Editor(QtWidgets.QMainWindow):
   def build_car_base(self):
     if self.model is None or self.car is None:
       return
-    from .. import carbase
     box = QtWidgets.QMessageBox(self)
     box.setWindowTitle('Build car base')
     box.setText(f'Rebuild the physics of {self.car.car_id}, fitted to this '
@@ -875,6 +893,7 @@ class Editor(QtWidgets.QMainWindow):
       return
     QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
     try:
+      self._prepare_car_output(fit=True)
       if self.car.saved:
         self.car.write_model(self.model)
       rep = carbase.build_base(self.model, self.car.work_dir, donor,
@@ -915,7 +934,6 @@ class Editor(QtWidgets.QMainWindow):
     """Problems that would make the game crash on this car."""
     if self.car is None or not self.car.saved:
       return []
-    from .. import carbase
     problems = carbase.check_folder(self.car.work_dir)
     if self.model is not None:
       problems += carbase.missing_references(self.model, self.car.work_dir)
@@ -1033,7 +1051,11 @@ class Editor(QtWidgets.QMainWindow):
     if not path:
       return
     try:
+      self._prepare_car_output()
       kn5.write(self.model, path)
+    except carbase.BaseError as exc:
+      QtWidgets.QMessageBox.warning(self, 'Export KN5', str(exc))
+      return False
     except Exception as exc:
       self._error('Export KN5', f'{exc}\n\n{traceback.format_exc()}')
       return

@@ -6,7 +6,7 @@ from pathlib import Path
 import struct
 import sys
 
-from . import convert, fbx, kn5, project
+from . import carbase, convert, fbx, kn5, project
 from .validate import validate
 
 
@@ -67,6 +67,9 @@ def _run(args):
   if any(issue.level == 'error' for issue in issues):
     return 1
   if args.command == 'convert':
+    model, fixes = carbase.prepare_export(model)
+    for fix in fixes:
+      print(fix, file=sys.stderr)
     kn5.write(model, args.output)
   return 0
 
@@ -92,7 +95,7 @@ def main(argv=None):
   try:
     return _run(args)
   except (OSError, ValueError, TypeError, KeyError, AttributeError, struct.error,
-          fbx.FBXError, kn5.KN5Error) as exc:
+          fbx.FBXError, kn5.KN5Error, carbase.BaseError) as exc:
     print(f'error: {exc}', file=sys.stderr)
     return 1
 

@@ -171,3 +171,19 @@ def test_empty_wheel_blocks_build(tmp_path):
     ['TYRE_LF']
   carcheck.move_wheel_meshes(model, 'LF')
   assert not [i for i in carcheck.analyze(model).issues if i.level == 'error']
+
+
+def test_prepare_export_preserves_healthy_car_and_generic_model():
+  car = _car_model()
+  car.root.children[0].matrix[3, 0] += .02
+  assert carbase.prepare_export(car)[0] is car
+  scene = kn5.KN5(root=kn5.Node(kn5.NODE, 'track'))
+  assert carbase.prepare_export(scene)[0] is scene
+
+
+def test_reject_zero_radius_before_export():
+  car = _car_model()
+  tyre = car.root.children[0].children[0]
+  tyre.vertices['pos'][:, 1:] = 0
+  with pytest.raises(carbase.BaseError, match='WHEEL_LF'):
+    carbase.prepare_export(car)

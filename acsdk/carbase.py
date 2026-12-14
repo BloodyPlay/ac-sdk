@@ -325,6 +325,41 @@ def _fit_clean(car, files, model, pos, bounds, s):
   files['dash_cam.ini'] = f'[DASH_CAM]\nPOS={e}\nEXP=25\n'.encode()
 
 
+def prepare_export(model, *, car=False, fit=False):
+  """Repair empty wheels before writing. Never mutate the caller on failure.
+
+  Ordinary saves preserve intentional pivot offsets on healthy cars. Building
+  a base requests full centring and validation, including the cockpit.
+  """
+  from copy import deepcopy
+  names = {f'WHEEL_{c}' for c in carcheck.CORNERS}
+  if not (car or fit):
+    found = {n.name for n, _, _ in model.root.walk() if n.name in names}
+    if len(found) < 3:
+      return model, []
+
+  report = carcheck.analyze(model)
+  notes = []
+  if fit or any(not report.slot(name).meshes for name in names):
+    model = deepcopy(model)
+    notes = carcheck.prepare_wheels(model)
+    report = carcheck.analyze(model)
+
+  errors = [f'{issue.target}: {issue.message}' for issue in report.issues
+            if issue.level == 'error' and (fit or issue.target in names)]
+  if errors:
+    raise BaseError('Fix the model in Car structure before saving:\n' +
+                    '\n'.join(errors))
+  for corner in carcheck.CORNERS:
+    dims = carcheck.wheel_dimensions(report.slot('WHEEL_' + corner))
+    if not dims or not all(np.isfinite(x) and x > 0 for x in dims):
+      raise BaseError(f'WHEEL_{corner}: invalid tyre diameter or width.')
+  if not all(x is not None and np.isfinite(x) and x > 0 for x in
+             (report.wheelbase, report.front_track, report.rear_track)):
+    raise BaseError('Check wheelbase and track in Car structure.')
+  return model, notes
+
+
 def model_problems(model):
   """Model structure errors that crash the game: [(level, text)]."""
   out = []
