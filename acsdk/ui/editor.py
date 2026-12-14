@@ -175,6 +175,11 @@ class Editor(QtWidgets.QMainWindow):
     self._mesh_index = {}       # id(node) -> viewport mesh index
     self.car_window = None
     self.data_window = None
+    self.wheel_window = None
+    self._wheel_timer = QtCore.QTimer(self)
+    self._wheel_timer.setSingleShot(True)
+    self._wheel_timer.setInterval(60)
+    self._wheel_timer.timeout.connect(self._preview_wheels)
     self.car = None             # carfolder.CarProject
     self.layout = None          # carphysics.PhysicsLayout from data/
     self.import_notes = []      # (level, message, target) kept in Issues
@@ -247,6 +252,10 @@ class Editor(QtWidgets.QMainWindow):
                            'Wheels, suspension and steering nodes')
     self.a_data = self._act('Car data…', self.open_data_window, 'Ctrl+D',
                             'Edit car.ini, engine.ini, suspensions.ini, …')
+    self.a_wheels = self._act('Wheel placement…', self.open_wheel_window,
+                              'Ctrl+Shift+W',
+                              'Wheel offset, track, height and body position '
+                              '(car.ini, suspensions.ini) with live preview')
     self.a_save_car = self._act('Save car mod as…', self.save_car_as,
                                 'Ctrl+Shift+S',
                                 'Choose where the car folder is saved')
@@ -283,7 +292,8 @@ class Editor(QtWidgets.QMainWindow):
       self.m_view.addAction(a)
     self.m_view.addSeparator()
     m_car = mb.addMenu('&Car')
-    for a in (self.a_car, self.a_data, self.a_base, None, self.a_align,
+    for a in (self.a_car, self.a_data, self.a_wheels, self.a_base, None,
+              self.a_align,
               self.a_sag,
               self.a_ghosts,
               None, self.a_save_car, self.a_open_car, self.a_show_car):
@@ -295,7 +305,8 @@ class Editor(QtWidgets.QMainWindow):
     tb.setMovable(False)
     self._main_tb = tb
     for a in (self.a_open_fbx, self.a_open_kn5, self.a_reimport, None,
-              self.a_save, self.a_export, None, self.a_car, self.a_data, None,
+              self.a_save, self.a_export, None, self.a_car, self.a_data, self.a_wheels,
+              None,
               self.a_fit, self.a_tex,
               self.a_lit, self.a_shadows, self.a_ground, self.a_sky,
               self.a_wire):
@@ -497,7 +508,7 @@ class Editor(QtWidgets.QMainWindow):
     for a in (self.a_save, self.a_save_car, self.a_export, self.a_fit, self.a_shot,
               self.a_car):
       a.setEnabled(has)
-    for a in (self.a_data, self.a_show_car, self.a_base):
+    for a in (self.a_data, self.a_wheels, self.a_show_car, self.a_base):
       a.setEnabled(has and self.car is not None)
     for a in (self.a_align, self.a_ghosts, self.a_sag):
       a.setEnabled(has and self.layout is not None)
@@ -746,6 +757,7 @@ class Editor(QtWidgets.QMainWindow):
     if self.data_window is not None and self.data_window.isVisible() and \
         self.car is not None:
       self.data_window.set_folder(self.car.data_dir, self.car.car_id)
+    self._sync_wheel_window()
 
   # Saving ------------------------------------------------------------------
   def _settings_payload(self):
@@ -882,6 +894,7 @@ class Editor(QtWidgets.QMainWindow):
     self._check_car_health(ask=True)
     if self.data_window is not None and self.data_window.isVisible():
       self.data_window.set_folder(self.car.data_dir, self.car.car_id)
+    self._sync_wheel_window()
     return True
 
   def build_car_base(self):
@@ -929,6 +942,7 @@ class Editor(QtWidgets.QMainWindow):
     self._physics_changed()
     if self.data_window is not None and self.data_window.isVisible():
       self.data_window.set_folder(self.car.data_dir, self.car.car_id)
+    self._sync_wheel_window()
     self._show_base_report(rep)
     self._check_car_health()
 
@@ -1015,6 +1029,59 @@ class Editor(QtWidgets.QMainWindow):
     if self.car is not None:
       QtGui.QDesktopServices.openUrl(
         QtCore.QUrl.fromLocalFile(self.car.work_dir))
+
+  def open_wheel_window(self):
+    if self.car is None or self.model is None:
+      return
+    from .wheel_window import WheelWindow
+    if self.wheel_window is None:
+      w = WheelWindow(self)
+      w.preview.connect(self._wheel_timer.start)
+      w.saved.connect(self._wheels_saved)
+      w.reverted.connect(self._physics_changed)
+      w.conflict_check = self._wheel_conflict
+      self.wheel_window = w
+    if not self.wheel_window.dirty or \
+        self.wheel_window.setup.data_dir != self.car.data_dir:
+      self.wheel_window.set_folder(self.car.data_dir, self.car.car_id)
+    if not self.a_align.isChecked():
+      self.a_align.setChecked(True)
+      self._rebuild_view()
+    self.wheel_window.show()
+    self.wheel_window.raise_()
+    self.wheel_window.activateWindow()
+
+  def _sync_wheel_window(self):
+    """Another car (or its data) was loaded: show its values."""
+    w = self.wheel_window
+    if w is not None and w.isVisible() and self.car is not None:
+      was_dirty = w.dirty
+      w.set_folder(self.car.data_dir, self.car.car_id)
+      if was_dirty:
+        self._physics_changed()
+        self.statusBar().showMessage('Unsaved wheel placement edits were '
+                                     'discarded for the newly loaded car.', 8000)
+
+  def _preview_wheels(self):
+    self._compute_physics()
+    self._rebuild_view()
+
+  def _wheels_saved(self):
+    if self.data_window is not None and self.data_window.isVisible():
+      self.data_window.reload_clean_files()
+    self._physics_changed()
+
+  def _wheel_conflict(self, names):
+    dw = self.data_window
+    if dw is None:
+      return None
+    busy = [n for n in names
+            if any(os.path.basename(p).lower() == n.lower() for p in dw.dirty)]
+    if not busy:
+      return None
+    return (f'{", ".join(busy)} also has unsaved edits in Car data. Saving here '
+            'writes the file now; Car data would overwrite it if saved later. '
+            'Save anyway?')
 
   def open_data_window(self):
     if self.car is None:
@@ -1538,9 +1605,15 @@ class Editor(QtWidgets.QMainWindow):
       return
     try:
       report = carcheck.analyze(self.model)
-      self.layout = carphysics.load_layout(
-        self.car.data_dir, carphysics.front_sign_of(report),
-        with_sag=self.a_sag.isChecked())
+      ww = self.wheel_window
+      if ww is not None and ww.dirty and ww.setup.data_dir == self.car.data_dir:
+        # Unsaved values in Wheel placement: show those.
+        self.layout = ww.setup.layout(carphysics.front_sign_of(report),
+                                      with_sag=self.a_sag.isChecked())
+      else:
+        self.layout = carphysics.load_layout(
+          self.car.data_dir, carphysics.front_sign_of(report),
+          with_sag=self.a_sag.isChecked())
       self._physics_report = report
     except Exception as exc:
       self.layout = None

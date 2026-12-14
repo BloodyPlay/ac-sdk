@@ -72,7 +72,10 @@ def _load(path):
 
 
 def tyre_sizes(data_dir):
-  doc = _load(os.path.join(data_dir, 'tyres.ini'))
+  return tyre_sizes_of(_load(os.path.join(data_dir, 'tyres.ini')))
+
+
+def tyre_sizes_of(doc):
   if doc is None:
     return {}
   idx = int(_num(doc.get('COMPOUND_DEFAULT', 'INDEX'), 0) or 0)
@@ -94,7 +97,16 @@ def load_layout(data_dir, front_sign=1, with_sag=True) -> PhysicsLayout | None:
   susp = _load(os.path.join(data_dir, 'suspensions.ini'))
   if susp is None:
     return None
-  car = _load(os.path.join(data_dir, 'car.ini'))
+  return layout_from_docs(susp, _load(os.path.join(data_dir, 'car.ini')),
+                          _load(os.path.join(data_dir, 'tyres.ini')),
+                          front_sign, with_sag)
+
+
+def layout_from_docs(susp, car, tyres=None, front_sign=1,
+                     with_sag=True) -> PhysicsLayout | None:
+  """load_layout() from IniDoc objects, e.g. values not saved yet."""
+  if susp is None:
+    return None
   lay = PhysicsLayout(front_sign=1 if front_sign >= 0 else -1)
 
   def need(doc, fname, section, key, default):
@@ -161,7 +173,7 @@ def load_layout(data_dir, front_sign=1, with_sag=True) -> PhysicsLayout | None:
       name = f'{kind}_{c}'
       gx = _num(susp.get('GRAPHICS_OFFSETS', name), 0.0)
       lay.positions[name] = centre + np.array([gx, 0.0, 0.0])
-  lay.tyres = tyre_sizes(data_dir)
+  lay.tyres = tyre_sizes_of(tyres)
   return lay
 
 
