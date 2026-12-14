@@ -262,7 +262,17 @@ class CarStructureWindow(QtWidgets.QMainWindow):
     self.b_wrap.clicked.connect(self._fix_wrap)
     self.b_add = QtWidgets.QPushButton('Add empty node…')
     self.b_add.clicked.connect(self._fix_add)
-    for b in (self.b_susp, self.b_centre, self.b_wrap, self.b_add):
+    self.b_auto = QtWidgets.QPushButton('Fix wheels (auto)')
+    self.b_auto.setToolTip('Moves tyre/rim meshes into empty WHEEL_ nodes, '
+                           'centres WHEEL_ on the tyre and SUSP_ on the wheel')
+    self.b_auto.clicked.connect(self._fix_auto)
+    self.b_move = QtWidgets.QPushButton('Move wheel meshes here')
+    self.b_move.setToolTip('Moves tyre/rim meshes that sit in SUSP_ into '
+                           'this WHEEL_ node')
+    self.b_move.clicked.connect(self._fix_move)
+    for b in (self.b_auto, self.b_susp, self.b_centre, self.b_wrap,
+              self.b_move,
+              self.b_add):
       fixes.addWidget(b)
     fixes.addStretch(1)
     rl.addLayout(fixes)
@@ -452,6 +462,9 @@ class CarStructureWindow(QtWidgets.QMainWindow):
                                   s.bbox is not None))
     self.b_wrap.setEnabled(bool(s and s.found and not s.is_dummy))
     self.b_add.setEnabled(bool(s and not s.found))
+    self.b_move.setEnabled(bool(
+      s and s.found and name.startswith('WHEEL_') and
+      carcheck.wheel_mesh_candidates(self.model, name[6:])))
 
   # Fixes
   def _changed(self, msg):
@@ -475,6 +488,31 @@ class CarStructureWindow(QtWidgets.QMainWindow):
     if s and s.node is not None and s.node.is_mesh:
       carcheck.wrap_mesh_in_dummy(self.model, s.node, name)
       self._changed(f'{name} is now an empty node containing {name}_MESH')
+
+  def _fix_auto(self):
+    done = carcheck.prepare_wheels(self.model)
+    if not done:
+      self.statusBar().showMessage('Wheels are already in order', 6000)
+      return
+    self._changed('; '.join(done))
+    QtWidgets.QMessageBox.information(self, 'Fix wheels', '\n'.join(done))
+
+  def _fix_move(self):
+    name = self._current_slot()
+    if not name or not name.startswith('WHEEL_'):
+      return
+    corner = name[6:]
+    cands = carcheck.wheel_mesh_candidates(self.model, corner)
+    if not cands:
+      return
+    r = QtWidgets.QMessageBox.question(
+      self, 'Move wheel meshes',
+      f'Move these from SUSP_{corner} into {name}?\n\n' +
+      '\n'.join(c.name for c in cands[:30]))
+    if r != QtWidgets.QMessageBox.Yes:
+      return
+    moved = carcheck.move_wheel_meshes(self.model, corner, cands)
+    self._changed(f'Moved {len(moved)} node(s) into {name}')
 
   def _fix_add(self):
     name = self._current_slot()

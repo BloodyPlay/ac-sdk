@@ -126,3 +126,48 @@ def test_damage_objects_and_collider(tmp_path):
          .get('BASIC', 'GRAPHICS_OFFSET').split(',')]
   # box bottom in model space is above the tyre contact patch (y=0)
   assert centre[1] - off[1] - size[1] / 2 >= 0.09
+
+
+def test_clean_base(tmp_path):
+  model = _car_model()
+  car = tmp_path / 'clean_car'
+  car.mkdir()
+  (car / 'animations').mkdir()
+  (car / 'animations' / 'steer.ksanim').write_bytes(b'x')
+  kn5.write(model, str(car / 'clean_car.kn5'))
+  rep = carbase.build_base(model, car, None, 'clean_car.kn5')
+  assert rep['source'] == 'built-in clean base'
+  assert carbase.check_folder(car) == []
+  assert carbase.missing_references(model, car) == []
+  report = carcheck.analyze(model)
+  lay = carphysics.load_layout(str(car / 'data'),
+                               carphysics.front_sign_of(report))
+  for c in carcheck.CORNERS:
+    assert np.allclose(lay.positions['WHEEL_' + c],
+                       report.slot('WHEEL_' + c).position, atol=1e-3)
+  data = car / 'data'
+  # every file referenced from an ini exists
+  for f in os.listdir(data):
+    if f.endswith('.ini'):
+      for line in (data / f).read_text().splitlines():
+        v = line.split('=', 1)[-1].strip()
+        if v.endswith('.lut'):
+          assert (data / v).is_file(), (f, v)
+  col = kn5.read(str(car / 'collider.kn5'))
+  assert col.root.children[0].children[0].vertices is not None
+  assert col.materials[0].shader == 'GL'
+
+
+def test_empty_wheel_blocks_build(tmp_path):
+  model = _car_model()
+  wheel = [n for n, _w, _p in model.root.walk() if n.name == 'WHEEL_LF'][0]
+  susp = [n for n, _w, _p in model.root.walk() if n.name == 'SUSP_LF'][0]
+  tyre = wheel.children.pop()
+  susp.children.append(tyre)
+  with pytest.raises(carbase.BaseError):
+    carbase.build_base(model, tmp_path, None)
+  # the RF wheel has TYRE_RF; base names differ by corner, so use words
+  assert [c.name for c in carcheck.wheel_mesh_candidates(model, 'LF')] == \
+    ['TYRE_LF']
+  carcheck.move_wheel_meshes(model, 'LF')
+  assert not [i for i in carcheck.analyze(model).issues if i.level == 'error']

@@ -196,8 +196,10 @@ def analyze(model: kn5.KN5) -> CarReport:
     if not s.found or not s.is_dummy:
       continue
     if not s.meshes:
-      issues.append(Issue('warning', 'No tyre/rim meshes inside; the wheel '
-                          'will be invisible.', s.name))
+      issues.append(Issue('error', 'No tyre/rim meshes inside: the game '
+                          'crashes loading the car (wheel radius 0). Move '
+                          'the tyre and rim here ("Move wheel meshes here").',
+                          s.name))
     if s.rotation_deg > 1.0:
       issues.append(Issue('warning', f'The wheel axis (the node\'s X axis) is '
                           f'tilted by {s.rotation_deg:.1f}° from the car\'s '
@@ -205,11 +207,18 @@ def analyze(model: kn5.KN5) -> CarReport:
                           s.name))
     if s.bbox is not None and s.position is not None:
       off = s.center - s.position
-      if np.linalg.norm(off) > 0.02:
+      radial = float(np.hypot(off[1], off[2]))
+      side = abs(float(off[0]))
+      if radial > 0.02:
         issues.append(Issue(
-          'warning', 'The node is {:.0f} mm from the centre of its meshes; '
-          'the wheel will wobble when it spins. Put the empty at the wheel '
-          'centre.'.format(np.linalg.norm(off) * 1000), s.name))
+          'warning', 'The node is {:.0f} mm off the wheel axis; the wheel '
+          'will wobble when it spins. Use "Centre node on its meshes".'
+          .format(radial * 1000), s.name))
+      elif side > 0.02:
+        issues.append(Issue(
+          'warning', 'The node is {:.0f} mm to the side of its tyre; the '
+          'physics wheel (the node) and the visible tyre will not line up. '
+          'Use "Centre node on its meshes".'.format(side * 1000), s.name))
     for mname, _n in s.meshes:
       if any(w in mname.lower() for w in _CALIPER_WORDS):
         issues.append(Issue('warning', f'{mname!r} looks like a caliper; '
@@ -367,14 +376,18 @@ def wrap_mesh_in_dummy(model, mesh_node, name, pivot=None):
   return dummy
 
 
-def recentre_dummy(model, name):
-  """Moves an empty to the centre of its meshes without moving the
-  meshes (compensates the children's transforms)."""
+def recentre_dummy(model, name, target=None):
+  """Moves an empty to the centre of its meshes (or to `target`, a world
+  position) without moving the meshes (compensates the children)."""
   report = analyze(model)
   s = report.slot(name)
-  if not s or not s.found or not s.is_dummy or s.bbox is None:
+  if not s or not s.found or not s.is_dummy:
     return False
-  delta_world = s.center - s.position
+  if target is None:
+    if s.bbox is None:
+      return False
+    target = s.center
+  delta_world = np.asarray(target, np.float64) - s.position
   node = s.node
   # world offset -> parent space offset (ignoring parent rotation scale)
   parent_world = np.identity(4)
@@ -399,3 +412,103 @@ def recentre_dummy(model, name):
       cm[3, :3] -= delta_local
       c.matrix = cm.astype(np.float32)
   return True
+
+
+def _base_name(name):
+  """'Plane.087' -> 'plane', 'por_wheellf.004' -> 'por_wheellf'."""
+  import re
+  n = re.sub(r'(\.\d+|_SUB\d+)+$', '', name).lower()
+  return re.sub(r'(?<![a-z])(lf|rf|lr|rr)(?![a-z])|(?<=[a-z])(lf|rf|lr|rr)$',
+                '', n)
+
+
+_WHEEL_WORDS = ('tyre', 'tire', 'rim', 'wheel', 'michelin', 'pirelli',
+                'spoke', 'lug', 'nut', 'disc', 'disk', 'rotor')
+
+
+def wheel_mesh_candidates(model, corner):
+  """Children of SUSP_<corner> that belong in WHEEL_<corner>: those whose
+  base names match the mirrored wheel's contents, else tyre/rim words."""
+  report = analyze(model)
+  susp = report.slot(f'SUSP_{corner}')
+  if not susp or not susp.found or not susp.node.children:
+    return []
+  mirror = {'LF': 'RF', 'RF': 'LF', 'LR': 'RR', 'RR': 'LR'}[corner]
+  ref = report.slot(f'WHEEL_{mirror}')
+  ref_names = set()
+  if ref and ref.found:
+    ref_names = {_base_name(c.name) for c in ref.node.children}
+  other_susp = report.slot(f'SUSP_{mirror}')
+  susp_names = set()
+  if other_susp and other_susp.found:
+    susp_names = {_base_name(c.name) for c in other_susp.node.children}
+  out = [c for c in susp.node.children
+         if _base_name(c.name) in ref_names and
+         _base_name(c.name) not in susp_names]
+  if not out:
+    out = [c for c in susp.node.children
+           if any(w in c.name.lower() for w in _WHEEL_WORDS)]
+  return out
+
+
+def move_wheel_meshes(model, corner, nodes=None):
+  """Moves wheel meshes from SUSP_<corner> into WHEEL_<corner>, keeping
+  their place in the world. Returns the names moved."""
+  report = analyze(model)
+  wheel = report.slot(f'WHEEL_{corner}')
+  susp = report.slot(f'SUSP_{corner}')
+  if not (wheel and wheel.found and wheel.is_dummy and susp and susp.found):
+    return []
+  nodes = wheel_mesh_candidates(model, corner) if nodes is None else nodes
+  worlds = {}
+  for n, w, _p in model.root.walk():
+    if n is wheel.node or n is susp.node:
+      worlds[id(n)] = w.astype(np.float64)
+  from_w = worlds[id(susp.node)]
+  to_w = worlds[id(wheel.node)]
+  change = from_w @ np.linalg.inv(to_w)       # row vectors: p_new = p @ change
+  moved = []
+  for c in nodes:
+    susp.node.children.remove(c)
+    if c.kind == kn5.NODE and c.matrix is not None:
+      c.matrix = (c.matrix.astype(np.float64) @ change).astype(np.float32)
+    elif c.vertices is not None:
+      v = c.vertices.copy()
+      v['pos'] = (v['pos'].astype(np.float64) @ change[:3, :3] +
+                  change[3, :3]).astype(np.float32)
+      for k in ('normal', 'tangent'):
+        if k in v.dtype.names:
+          v[k] = (v[k].astype(np.float64) @ change[:3, :3]).astype(np.float32)
+      c.vertices = v
+      c.bounding_sphere = kn5.bounding_sphere(v['pos'])
+    wheel.node.children.append(c)
+    moved.append(c.name)
+  return moved
+
+
+def prepare_wheels(model):
+  """One-click wheel fix: moves tyre/rim meshes that sit in SUSP_ into the
+  empty WHEEL_, puts every WHEEL_ at the centre of its tyre, and SUSP_ at
+  its wheel. Returns a list of what was done."""
+  done = []
+  for c in CORNERS:
+    s = analyze(model).slot(f'WHEEL_{c}')
+    if s and s.found and s.is_dummy and not s.meshes:
+      moved = move_wheel_meshes(model, c)
+      if moved:
+        done.append(f'WHEEL_{c}: moved {len(moved)} mesh node(s) from SUSP_{c}')
+  for c in CORNERS:
+    s = analyze(model).slot(f'WHEEL_{c}')
+    if s and s.found and s.is_dummy and s.bbox is not None and \
+        np.linalg.norm(s.center - s.position) > 0.005:
+      recentre_dummy(model, f'WHEEL_{c}')
+      done.append(f'WHEEL_{c}: centred on its tyre')
+  for c in CORNERS:
+    r = analyze(model)
+    w, su = r.slot(f'WHEEL_{c}'), r.slot(f'SUSP_{c}')
+    if w.found and su.found and su.is_dummy and w.position is not None and \
+        np.linalg.norm(su.position - w.position) > 0.005:
+      recentre_dummy(model, f'SUSP_{c}', w.position)
+      done.append(f'SUSP_{c}: moved to its wheel centre')
+  return done
+

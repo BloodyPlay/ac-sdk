@@ -766,10 +766,11 @@ class Editor(QtWidgets.QMainWindow):
         self._fill_ui_car(o)
       path = self.car.save_to(o['dest'], self.model, o['model_file'])
       base = None
-      if o['donor']:
+      if o['donor'] is not None:
         from .. import carbase
-        base = carbase.build_base(self.model, self.car.work_dir, o['donor'],
-                                  self.car.model_file, o['name'] or None)
+        base = carbase.build_base(self.model, self.car.work_dir,
+                                  o['donor'] or None, self.car.model_file,
+                                  o['name'] or None)
       self._write_preview()
     except Exception as exc:
       QtWidgets.QApplication.restoreOverrideCursor()
@@ -794,18 +795,28 @@ class Editor(QtWidgets.QMainWindow):
     if self.model is None or self.car is None:
       return
     from .. import carbase
-    start = self.settings.value('ac_dir') or carfolder.find_ac_dir() or ''
-    start = carfolder.cars_dir(start) if carfolder.is_ac_dir(start) else ''
-    donor = QtWidgets.QFileDialog.getExistingDirectory(
-      self, 'Base car (any car: its physics is fitted to this model)', start)
-    if not donor:
-      return
-    r = QtWidgets.QMessageBox.question(
-      self, 'Build car base',
-      f'Rebuild the physics of {self.car.car_id} from '
-      f'{os.path.basename(donor)} and fit it to this model?\n\nThe current '
-      'data folder is kept as data_backup_<date>.')
-    if r != QtWidgets.QMessageBox.Yes:
+    box = QtWidgets.QMessageBox(self)
+    box.setWindowTitle('Build car base')
+    box.setText(f'Rebuild the physics of {self.car.car_id}, fitted to this '
+                'model?\n\nClean base: only the files the game needs, '
+                'nothing from other cars (plain RWD road car, tune it in Car '
+                'data).\nFrom another car: that car\'s physics.\n\nThe '
+                'current data folder is kept as data_backup_<date>.')
+    b_clean = box.addButton('Clean base', QtWidgets.QMessageBox.AcceptRole)
+    b_donor = box.addButton('From another car…',
+                            QtWidgets.QMessageBox.ActionRole)
+    box.addButton(QtWidgets.QMessageBox.Cancel)
+    box.exec()
+    if box.clickedButton() is b_clean:
+      donor = None
+    elif box.clickedButton() is b_donor:
+      start = self.settings.value('ac_dir') or carfolder.find_ac_dir() or ''
+      start = carfolder.cars_dir(start) if carfolder.is_ac_dir(start) else ''
+      donor = QtWidgets.QFileDialog.getExistingDirectory(
+        self, 'Base car (its physics is fitted to this model)', start)
+      if not donor:
+        return
+    else:
       return
     QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
     try:

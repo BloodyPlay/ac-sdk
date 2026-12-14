@@ -41,6 +41,8 @@ acsdk/
                the model (WB/track/tyres/GRAPHICS_OFFSET/rear BASEY, lods,
                drops donor-mesh entries), box collider.kn5, shadows,
                ui_car.json fix; check_folder() = what the game needs
+  cleanbase.py Built-in clean base (RWD road car, only required files);
+               build_base(donor_dir=None) uses it
   acdfile.py   data.acd reader/writer (vendored from acmm, GPL-2.0, P. Kosarev)
   ui/car_window.py   Car structure window (top view, slots, fixes)
   ui/data_window.py  Car data window (INI form with comment hints, LUT graph)
@@ -166,4 +168,13 @@ moppius/blender-assetto-corsa-tools (Python writer).
   the CG, box bottom 10 cm above the tyre contact; ambient_shadows.ini sized
   to the body. Health check also lists data entries naming missing nodes,
   missing .ksanim files and CENTER-only colliders (missing_references()).
+- 2026-12-14 (Claude): third crash (same place, after the collider). Real
+  cause found in the model: WHEEL_LF was empty, its tyre/rim meshes sat in
+  SUSP_LF ("GRAPHICS RADIUS: 0" in log). Added: empty WHEEL_ = error,
+  carcheck.move_wheel_meshes / prepare_wheels ("Fix wheels (auto)" in Car
+  structure: move meshes, centre WHEEL_ on tyre, SUSP_ on wheel); build_base
+  refuses while the model has errors. Added cleanbase.py (clean base, the
+  default in Build car base and Save car mod). Collider.kn5 now Kunos-like
+  (two NODEs, shader GL, per-face verts); colliders.ini = 10 cm floor plate
+  like Kunos. Reference: ks_mazda_miata data.acd/collider read (not stored).
 

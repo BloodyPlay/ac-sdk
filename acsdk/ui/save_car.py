@@ -56,10 +56,12 @@ class SaveCarDialog(QtWidgets.QDialog):
     form.addRow('Brand', self.brand)
 
     self.use_donor = QtWidgets.QCheckBox('Build the car base (physics, '
-                                         'collider, shadows) from another car, '
-                                         'fitted to this model')
-    self.donor = QtWidgets.QLineEdit(settings.value('last_donor', ''))
-    self.donor.setPlaceholderText('Any car folder (data/ or data.acd)')
+                                         'collider, shadows), fitted to this '
+                                         'model')
+    self.donor = QtWidgets.QLineEdit('')
+    self.use_donor.setChecked(not getattr(project, 'saved', False))
+    self.donor.setPlaceholderText('Empty: clean built-in base. Or a car '
+                                  'folder (data/ or data.acd)')
     b_donor = QtWidgets.QPushButton('Browse…')
     b_donor.clicked.connect(self._pick_donor)
     drow = QtWidgets.QHBoxLayout()
@@ -113,8 +115,8 @@ class SaveCarDialog(QtWidgets.QDialog):
                    'texture, animations, extension and sfx folders.')
     if not self.use_donor.isChecked() and not exists:
       notes.append('⚠ Without a base the game crashes when loading the car '
-                   '(no physics). Tick "Build the car base" and pick any car, '
-                   'e.g. a Kunos one.')
+                   '(no physics). Tick "Build the car base" (empty donor = '
+                   'clean base).')
     self.note.setText('\n'.join(notes))
 
   def _pick_ac(self):
@@ -144,7 +146,7 @@ class SaveCarDialog(QtWidgets.QDialog):
       has_acd = os.path.isdir(d) and any(
         f.lower().startswith('data') and f.lower().endswith('.acd')
         for f in os.listdir(d))
-      if not (os.path.isdir(os.path.join(d, 'data')) or has_acd):
+      if d and not (os.path.isdir(os.path.join(d, 'data')) or has_acd):
         QtWidgets.QMessageBox.warning(
           self, 'Donor car', 'Pick a car folder with a data folder or a '
           'data.acd file.')

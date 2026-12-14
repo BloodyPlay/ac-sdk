@@ -67,7 +67,7 @@ def test_missing_and_fix():
 def test_off_centre_and_recentre():
   model = _car(offset_lf=(0, 0.1, 0))
   r = carcheck.analyze(model)
-  assert any(i.target == 'WHEEL_LF' and 'centre' in i.message for i in r.issues)
+  assert any(i.target == 'WHEEL_LF' and 'Centre node' in i.message for i in r.issues)
   before = r.slot('WHEEL_LF').bbox
   assert carcheck.recentre_dummy(model, 'WHEEL_LF')
   r = carcheck.analyze(model)

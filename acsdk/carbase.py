@@ -173,7 +173,7 @@ def model_geometry(model):
   return wheels, (lo, hi), carphysics.front_sign_of(report)
 
 
-def fit(files, model, model_file, car_name):
+def fit(files, model, model_file, car_name, clean=False):
   """Edits the donor files in place to fit the model. Returns notes."""
   notes = []
   wheels, (blo, bhi), s = model_geometry(model)
@@ -252,6 +252,8 @@ def fit(files, model, model_file, car_name):
                  'direction in the game.')
   car.set('INFO', 'SCREEN_NAME', car_name)
   car.set('INFO', 'SHORT_NAME', car_name[:12])
+  if clean:
+    _fit_clean(car, files, model, pos, (blo, bhi), s)
 
   # lods.ini: only our model
   lods = _doc(files, 'lods.ini')
@@ -297,6 +299,42 @@ def fit(files, model, model_file, car_name):
   return notes, sizes, (clo, chi), offset
 
 
+def _fit_clean(car, files, model, pos, bounds, s):
+  """Model-derived values the clean base needs beyond fit(): inertia from
+  the body size, driver eyes and dash camera behind the steering wheel."""
+  blo, bhi = bounds
+  size = bhi - blo
+  car.set('BASIC', 'INERTIA', ','.join(_fmt(v) for v in
+                                       (size[0], size[1] * 0.95,
+                                        size[2] * 0.88)))
+  report = carcheck.analyze(model)
+  steer = report.slot('STEER_HR')
+  if steer and steer.found and steer.position is not None:
+    eyes = steer.position + np.array([0, 0.28, -0.42 * s])
+  else:
+    x = (pos['LF'][0] + pos['LR'][0]) / 2 * 0.45
+    eyes = np.array([x, blo[1] + size[1] * 0.80,
+                     (blo[2] + bhi[2]) / 2 - 0.1 * s])
+  e = ','.join(_fmt(v) for v in eyes)
+  car.set('GRAPHICS', 'DRIVEREYES', e)
+  front = bhi[2] if s > 0 else blo[2]
+  car.set('GRAPHICS', 'BUMPER_CAMERA_POS',
+          f'0,{_fmt(blo[1] + size[1] * 0.35)},{_fmt(front)}')
+  car.set('GRAPHICS', 'BONNET_CAMERA_POS',
+          f'0,{_fmt(bhi[1] - 0.25)},{_fmt(front * 0.35)}')
+  files['dash_cam.ini'] = f'[DASH_CAM]\nPOS={e}\nEXP=25\n'.encode()
+
+
+def model_problems(model):
+  """Model structure errors that crash the game: [(level, text)]."""
+  out = []
+  for i in carcheck.analyze(model).issues:
+    if i.level == 'error':
+      out.append(('error', f'{i.target}: {i.message}' if i.target
+                  else i.message))
+  return out
+
+
 def _drop_missing(doc, pattern, keys, names):
   """Removes [PREFIX_n] sections whose NAME is not in the model and
   renumbers the rest (AC stops at the first missing index)."""
@@ -340,33 +378,60 @@ def _drop_missing(doc, pattern, keys, names):
 # ---------------------------------------------------------------------------
 
 def collider_kn5(lo, hi) -> bytes:
-  """A box collider model around the body."""
-  c = (lo + hi) / 2
-  h = (hi - lo) / 2
-  corners = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1)
-                      for z in (-1, 1)], np.float32) * h + c
-  faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6),
-           (0, 2, 6, 4), (1, 5, 7, 3)]
-  idx = []
-  for a, b, cc, d in faces:
-    idx += [a, b, cc, a, cc, d]
-  nrm = corners - c
-  nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
-  mesh = convert.make_mesh_node('collider', corners.astype(np.float32),
-                                nrm.astype(np.float32),
-                                np.zeros((8, 2), np.float32),
+  """A box collider model around the body, laid out like Kunos ones:
+  NODE 'FBX: collision box.FBX' > NODE 'collision box' > mesh, shader GL,
+  one quad per face with its own vertices, normals and UVs."""
+  lo = np.asarray(lo, np.float64)
+  hi = np.asarray(hi, np.float64)
+  pos, nrm, uv, idx = [], [], [], []
+  for axis in range(3):
+    for sign in (-1, 1):
+      n = np.zeros(3)
+      n[axis] = sign
+      u_ax, v_ax = [a for a in range(3) if a != axis]
+      quad = []
+      for du, dv in ((0, 0), (1, 0), (1, 1), (0, 1)):
+        p = np.where(n > 0, hi, lo).astype(np.float64)
+        p[u_ax] = (lo, hi)[du][u_ax]
+        p[v_ax] = (lo, hi)[dv][v_ax]
+        quad.append(p)
+      # outward winding (AC/DirectX: clockwise when seen from outside)
+      a, b, c = quad[0], quad[1], quad[2]
+      if np.dot(np.cross(b - a, c - a), n) > 0:
+        quad = quad[::-1]
+      base = len(pos)
+      for k, p in enumerate(quad):
+        pos.append(p)
+        nrm.append(n)
+        uv.append(((0, 0), (1, 0), (1, 1), (0, 1))[k])
+      idx += [base, base + 1, base + 2, base, base + 2, base + 3]
+  mesh = convert.make_mesh_node('collision box',
+                                np.array(pos, np.float32),
+                                np.array(nrm, np.float32),
+                                np.array(uv, np.float32),
                                 np.array(idx, np.uint32), 0)
-  root = kn5.Node(kn5.NODE, 'collider', matrix=np.identity(4, np.float32),
-                  children=[mesh])
-  model = kn5.KN5(version=5, root=root, materials=[kn5.Material('collider')])
+  inner = kn5.Node(kn5.NODE, 'collision box',
+                   matrix=np.identity(4, np.float32), children=[mesh])
+  root = kn5.Node(kn5.NODE, 'FBX: collision box.FBX',
+                  matrix=np.identity(4, np.float32), children=[inner])
+  mat = kn5.Material('collider')
+  mat.shader = 'GL'
+  model = kn5.KN5(version=5, root=root, materials=[mat])
   return kn5.write(model)
 
 
 def colliders_ini(lo, hi, graphics_offset=(0, 0, 0)):
-  """colliders.ini box. Coordinates are relative to the CG (model space +
+  """colliders.ini: like Kunos cars, a 10 cm plate under the floor
+  (85% of the body's width and length), its bottom at the lowest point of
+  the collision box. Coordinates are relative to the CG (model space +
   GRAPHICS_OFFSET); the key is CENTRE, AC ignores CENTER."""
-  c = (lo + hi) / 2 + np.asarray(graphics_offset, float)
-  size = hi - lo
+  lo = np.asarray(lo, float)
+  hi = np.asarray(hi, float)
+  c = (lo + hi) / 2
+  size = (hi - lo) * [0.85, 0, 0.85]
+  size[1] = 0.10
+  c[1] = lo[1] + 0.05
+  c = c + np.asarray(graphics_offset, float)
   return ('[COLLIDER_0]\nCENTRE=' + ','.join(_fmt(v) for v in c) +
           '\nSIZE=' + ','.join(_fmt(v) for v in size) +
           '\nGROUND_ENABLE=1\n').encode()
@@ -413,8 +478,10 @@ def fix_ui_car(path, name):
 # Entry points
 # ---------------------------------------------------------------------------
 
-def build_base(model, car_dir, donor_dir, model_file=None, car_name=None):
-  """Rebuilds car_dir/data from the donor, fitted to the model.
+def build_base(model, car_dir, donor_dir=None, model_file=None,
+               car_name=None):
+  """Rebuilds car_dir/data from the donor (None: the built-in clean base),
+  fitted to the model.
 
   Returns a dict: source, notes, backup (path or None), copied files.
   """
@@ -428,8 +495,17 @@ def build_base(model, car_dir, donor_dir, model_file=None, car_name=None):
         car_name = json.load(fp).get('name') or car_id
     except (OSError, ValueError):
       car_name = car_id
-  files, source = read_donor(donor_dir)
-  notes, sizes, (lo, hi), offset = fit(files, model, model_file, car_name)
+  if donor_dir:
+    files, source = read_donor(donor_dir)
+  else:
+    from . import cleanbase
+    files, source = cleanbase.files(), 'built-in clean base'
+  problems = [m for lv, m in model_problems(model) if lv == 'error']
+  if problems:
+    raise BaseError('Fix the model first (Car structure):\n• ' +
+                    '\n• '.join(problems))
+  notes, sizes, (lo, hi), offset = fit(files, model, model_file, car_name,
+                                       clean=not donor_dir)
 
   data = os.path.join(car_dir, 'data')
   backup = None
@@ -454,13 +530,13 @@ def build_base(model, car_dir, donor_dir, model_file=None, car_name=None):
   with open(os.path.join(car_dir, 'collider.kn5'), 'wb') as fp:
     fp.write(collider_kn5(lo, hi))
   copied.append('collider.kn5 (generated box)')
-  for f in ('driver_base_pos.knh',):
+  for f in ('driver_base_pos.knh',) if donor_dir else ():
     src = os.path.join(donor_dir, f)
     dst = os.path.join(car_dir, f)
     if os.path.isfile(src) and not os.path.isfile(dst):
       shutil.copy2(src, dst)
       copied.append(f)
-  anim_src = os.path.join(donor_dir, 'animations')
+  anim_src = os.path.join(donor_dir or car_dir, 'animations')
   d3d = _doc(files, 'driver3d.ini')
   for e in d3d.entries:
     if e.value.lower().endswith('.ksanim'):
@@ -476,8 +552,8 @@ def build_base(model, car_dir, donor_dir, model_file=None, car_name=None):
     dst = os.path.join(car_dir, f)
     if os.path.isfile(dst):
       continue
-    src = os.path.join(donor_dir, f)
-    if os.path.isfile(src):
+    src = os.path.join(donor_dir, f) if donor_dir else ''
+    if src and os.path.isfile(src):
       shutil.copy2(src, dst)
       copied.append(f)
     else:
@@ -529,11 +605,19 @@ def check_folder(car_dir):
 def missing_references(model, car_dir):
   """Entries in data/ that name nodes the model does not have, and
   animations whose .ksanim file is missing: [(level, text)]."""
-  out = []
+  out = [(lv, '[model] ' + t) for lv, t in model_problems(model)]
   data = os.path.join(car_dir, 'data')
   if not os.path.isdir(data):
     return out
   names = {n.name for n, _w, _p in model.root.walk()}
+  d3 = os.path.join(data, 'driver3d.ini')
+  if os.path.isfile(d3):
+    anim = IniDoc.load(d3).get('STEER_ANIMATION', 'NAME')
+    anim = (anim or '').split(';')[0].strip()
+    if anim and not os.path.isfile(os.path.join(car_dir, 'animations', anim)):
+      out.append(('error', f'animations/{anim} is missing (driver3d.ini): '
+                  'copy steer.ksanim from any car with a similar steering '
+                  'wheel position.'))
   for fname, (pattern, keys) in _MESH_SECTIONS.items():
     p = os.path.join(data, fname)
     if not os.path.isfile(p):
