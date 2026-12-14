@@ -1759,9 +1759,12 @@ class Editor(QtWidgets.QMainWindow):
       return None
     from .. import driver as drv
     cd = self.car_driver
-    if self._driver_delta is not None:
-      cd = cd.moved(self._driver_delta)
+    state = self._driver_delta
     try:
+      if state is not None and self.driver_window is not None:
+        anim = cd.steer_anim()
+        cd, _report = self.driver_window.apply(
+          cd, frames=[anim.frame_count // 2] if anim is not None else None)
       return self._driver_model, drv.posed_driver(self._driver_model, cd)
     except Exception as exc:
       self.statusBar().showMessage(f'Could not pose the driver: {exc}', 8000)
@@ -1782,7 +1785,8 @@ class Editor(QtWidgets.QMainWindow):
     if not self.driver_window.dirty:
       sign = carphysics.front_sign_of(carcheck.analyze(self.model))
       notes = [self._driver_note] if self._driver_note else []
-      self.driver_window.set_driver(self.car_driver, sign, notes)
+      self.driver_window.set_driver(self.car_driver, sign, notes,
+                                    self._hands_context())
     if not self.a_show_driver.isChecked():
       self.a_show_driver.setChecked(True)
       self._rebuild_view()
@@ -1790,9 +1794,24 @@ class Editor(QtWidgets.QMainWindow):
     self.driver_window.raise_()
     self.driver_window.activateWindow()
 
-  def _driver_preview(self, delta):
+  def _hands_context(self):
+    """What Driver position needs to fit the hands, or None."""
+    from .. import driver as drv
+    from .driver_window import HandsContext
+    if self._driver_model is None or self.car_driver is None or \
+        not self.car_driver.ok or self.model is None:
+      return None
+    wheel = drv.wheel_of(self.model, drv.steer_lock(self.car.work_dir)
+                         if self.car else 360.0)
+    if wheel is None:
+      return None
+    wheel.sign = drv.turning_sign(self.car_driver, self._driver_model, wheel)
+    return HandsContext(self._driver_model, wheel, drv.wheel_rim_points(self.model))
+
+  def _driver_preview(self, state):
     import numpy as np
-    self._driver_delta = None if not np.any(np.abs(delta) > 1e-9) else delta
+    moved = np.any(np.abs(state['delta']) > 1e-9) or state['offsets']
+    self._driver_delta = state if moved else None
     self._driver_timer.start()
 
   def _driver_saved(self):
@@ -1810,7 +1829,8 @@ class Editor(QtWidgets.QMainWindow):
       if self.car_driver is not None and self.car_driver.ok:
         sign = carphysics.front_sign_of(carcheck.analyze(self.model))
         w.set_driver(self.car_driver, sign,
-                     [self._driver_note] if self._driver_note else [])
+                     [self._driver_note] if self._driver_note else [],
+                     self._hands_context())
       else:
         w.hide()
 

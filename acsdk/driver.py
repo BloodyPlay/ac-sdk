@@ -20,6 +20,7 @@ row 3). ksanim v2 frames are quaternion (x, y, z, w), translation, scale.
 
 from __future__ import annotations
 
+import math
 import os
 import struct
 from dataclasses import dataclass, field
@@ -409,3 +410,292 @@ def find_driver_model(ac_dir, name):
     if os.path.isfile(p):
       return p, n != name
   return None, False
+
+
+# ---------------------------------------------------------------------------
+# Hands on the steering wheel (two-bone IK over the steer animation)
+# ---------------------------------------------------------------------------
+
+ARM_CHAIN = {side: (f'DRIVER:RIG_Arm_{side}', f'DRIVER:RIG_ForeArm_{side}',
+                    f'DRIVER:RIG_ForeArm_END_{side}', f'DRIVER:RIG_HAND_{side}')
+             for side in 'LR'}
+
+
+@dataclass
+class Wheel:
+  """The steering wheel as the animation turns it: centre, orientation
+  (rows = local X across, Y up the wheel, Z the steering axis), the
+  animation's lock (driver3d.ini [STEER_ANIMATION] LOCK, degrees each way)
+  and the turning direction of the frames."""
+  centre: np.ndarray
+  axes: np.ndarray
+  lock: float = 360.0
+  sign: float = 1.0
+
+  def angle(self, frame, frames):
+    if frames <= 1:
+      return 0.0
+    return self.sign * math.radians(-self.lock + 2 * self.lock * frame / (frames - 1))
+
+  def rotation(self, frame, frames):
+    """Row-vector rotation of the wheel at `frame` relative to straight."""
+    return _axis_rotation(self.axes[2], self.angle(frame, frames) -
+                          self.angle((frames - 1) / 2, frames))
+
+
+def _axis_rotation(axis, angle):
+  a = np.asarray(axis, np.float64)
+  a = a / (np.linalg.norm(a) or 1.0)
+  x, y, z = a
+  c, s = math.cos(angle), math.sin(angle)
+  col = np.array([[c + x * x * (1 - c), x * y * (1 - c) - z * s, x * z * (1 - c) + y * s],
+                  [y * x * (1 - c) + z * s, c + y * y * (1 - c), y * z * (1 - c) - x * s],
+                  [z * x * (1 - c) - y * s, z * y * (1 - c) + x * s, c + z * z * (1 - c)]])
+  return col.T
+
+
+def _min_rotation(u, v):
+  """Row-vector rotation taking direction u to direction v (shortest)."""
+  u = np.asarray(u, np.float64) / (np.linalg.norm(u) or 1.0)
+  v = np.asarray(v, np.float64) / (np.linalg.norm(v) or 1.0)
+  axis = np.cross(u, v)
+  s = np.linalg.norm(axis)
+  c = float(np.clip(np.dot(u, v), -1.0, 1.0))
+  if s < 1e-9:
+    if c > 0:
+      return np.identity(3)
+    perp = np.cross(u, [1, 0, 0]) if abs(u[0]) < 0.9 else np.cross(u, [0, 1, 0])
+    return _axis_rotation(perp, math.pi)
+  return _axis_rotation(axis / s, math.atan2(s, c))
+
+
+def _quaternion(rot):
+  """(x, y, z, w) of a row-vector rotation matrix (inverse of trs_matrix)."""
+  m = np.asarray(rot, np.float64).T            # column convention
+  t = np.trace(m)
+  if t > 0:
+    s = math.sqrt(t + 1.0) * 2
+    w, x = 0.25 * s, (m[2, 1] - m[1, 2]) / s
+    y, z = (m[0, 2] - m[2, 0]) / s, (m[1, 0] - m[0, 1]) / s
+  elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
+    s = math.sqrt(1.0 + m[0, 0] - m[1, 1] - m[2, 2]) * 2
+    w, x = (m[2, 1] - m[1, 2]) / s, 0.25 * s
+    y, z = (m[0, 1] + m[1, 0]) / s, (m[0, 2] + m[2, 0]) / s
+  elif m[1, 1] > m[2, 2]:
+    s = math.sqrt(1.0 + m[1, 1] - m[0, 0] - m[2, 2]) * 2
+    w, x = (m[0, 2] - m[2, 0]) / s, (m[0, 1] + m[1, 0]) / s
+    y, z = 0.25 * s, (m[1, 2] + m[2, 1]) / s
+  else:
+    s = math.sqrt(1.0 + m[2, 2] - m[0, 0] - m[1, 1]) * 2
+    w, x = (m[1, 0] - m[0, 1]) / s, (m[0, 2] + m[2, 0]) / s
+    y, z = (m[1, 2] + m[2, 1]) / s, 0.25 * s
+  q = np.array([x, y, z, w])
+  return q / np.linalg.norm(q)
+
+
+def _split(m):
+  """Rotation (orthonormal rows), translation and per-row scale."""
+  m = np.asarray(m, np.float64)
+  scale = np.linalg.norm(m[:3, :3], axis=1)
+  rot = m[:3, :3] / np.where(scale > 1e-12, scale, 1.0)[:, None]
+  return rot, m[3, :3].copy(), scale
+
+
+def wheel_of(car_model, driver_ini_lock=360.0):
+  """Wheel from the car model's STEER_HR (None if it has none)."""
+  for node, world, _p in car_model.root.walk():
+    if node.name == 'STEER_HR':
+      rot, pos, _s = _split(world)
+      return Wheel(pos, rot, float(driver_ini_lock))
+  return None
+
+
+def steer_lock(folder):
+  ini = _read_ini(os.path.join(folder, 'data', 'driver3d.ini'))
+  try:
+    return float((ini.get('STEER_ANIMATION', 'LOCK') or '360').split(';')[0])
+  except (AttributeError, ValueError):
+    return 360.0
+
+
+def turning_sign(car_driver, driver_model, wheel):
+  """+1 or -1: which way the animation turns the hands about the steering
+  axis as the frames go up (measured on the hands)."""
+  anim = car_driver.steer_anim()
+  if anim is None or anim.frame_count < 3:
+    return 1.0
+  mid = anim.frame_count // 2
+  a, b = car_driver.pose(driver_model, mid), car_driver.pose(driver_model, mid + 2)
+  total = 0.0
+  for side in 'LR':
+    name = ARM_CHAIN[side][3]
+    if name not in a:
+      continue
+    p0 = a[name][3, :3] - wheel.centre
+    p1 = b[name][3, :3] - wheel.centre
+    total += float(np.dot(np.cross(p0, p1), wheel.axes[2]))
+  return 1.0 if total >= 0 else -1.0
+
+
+def _parents(driver_model):
+  out = {}
+
+  def rec(node, parent):
+    if node.kind == 1:        # kn5.NODE
+      out.setdefault(node.name, parent)
+      parent = node.name
+    for c in node.children:
+      rec(c, parent)
+  rec(driver_model.root, None)
+  return out
+
+
+def fit_hands(car_driver, driver_model, wheel, offsets, frames=None,
+              hold=False):
+  """A copy of `car_driver` with each hand moved by offsets[side] (metres, in
+  the wheel's axes at straight ahead: X across, Y up the wheel, Z along the
+  steering axis), turning with the wheel in every frame, the arm following
+  by two-bone IK (shoulder fixed, elbow kept in its plane, hand keeps its
+  orientation). Returns (driver, report) where report[side] is the largest
+  distance (m) a hand could not reach. `frames`: only these frames (preview);
+  default all, and the knh gets the straight-ahead pose too. `hold`: the
+  hands keep the straight-ahead grip in every frame, turning rigidly with
+  the wheel, instead of following the animation's own hand path."""
+  import copy
+  out = copy.deepcopy(car_driver)
+  anim = out.steer_anim()
+  report = {}
+  if anim is None or not offsets:
+    return out, report
+  count = anim.frame_count
+  frames = range(count) if frames is None else frames
+  parents = _parents(driver_model)
+  mid = count // 2
+  originals = {f: car_driver.pose(driver_model, f) for f in set(frames) | {mid}}
+  for side, offset in offsets.items():
+    offset = np.asarray(offset, np.float64)
+    if not np.any(np.abs(offset) > 1e-9):
+      continue
+    arm, fore, end, hand = ARM_CHAIN[side]
+    tracks = {n: anim.track(n) for n in (arm, fore, hand)}
+    if any(t is None for t in tracks.values()) or any(
+        n not in parents for n in (arm, fore, end, hand)):
+      report[side] = None
+      continue
+    delta0 = offset @ wheel.axes
+    worst = 0.0
+    for f in frames:
+      world = originals[f]
+      R_arm, S, _ = _split(world[arm])
+      R_fore, E, _ = _split(world[fore])
+      R_end, _P, _ = _split(world[end])
+      R_hand, W, _ = _split(world[hand])
+      turn = wheel.rotation(f, count)
+      if hold:
+        R_mid, W_mid, _ = _split(originals[mid][hand])
+        target = wheel.centre + (W_mid + delta0 - wheel.centre) @ turn
+        R_hand = R_mid @ turn
+      else:
+        target = W + delta0 @ turn
+      l1, l2 = np.linalg.norm(E - S), np.linalg.norm(W - E)
+      d_vec = target - S
+      d = np.linalg.norm(d_vec)
+      lo, hi = abs(l1 - l2) + 1e-4, l1 + l2 - 1e-4
+      clamped = min(max(d, lo), hi)
+      worst = max(worst, abs(d - clamped))
+      direction = d_vec / (d or 1.0)
+      target = S + direction * clamped
+      a = (l1 * l1 - l2 * l2 + clamped * clamped) / (2 * clamped)
+      h = math.sqrt(max(l1 * l1 - a * a, 0.0))
+      pole = (E - S) - direction * np.dot(E - S, direction)
+      if np.linalg.norm(pole) < 1e-6:
+        pole = np.cross(direction, wheel.axes[2])
+      pole /= np.linalg.norm(pole) or 1.0
+      E_new = S + direction * a + pole * h
+      Q1 = _min_rotation(E - S, E_new - S)
+      wrist_after = E_new + (W - E) @ Q1
+      Q2 = _min_rotation(wrist_after - E_new, target - E_new)
+      R_arm_new = R_arm @ Q1
+      R_fore_new = R_fore @ Q1 @ Q2
+
+      def local_rot(rot_world, parent_name, new_parent_rot=None):
+        pr = new_parent_rot if new_parent_rot is not None else \
+          _split(world[parent_name])[0]
+        return rot_world @ pr.T
+
+      rots = {arm: local_rot(R_arm_new, parents[arm]),
+              fore: local_rot(R_fore_new, None, R_arm_new)}
+      # ForeArm_END keeps its local transform; the hand keeps its world turn
+      R_end_local = R_end @ R_fore.T
+      R_end_new = R_end_local @ R_fore_new
+      rots[hand] = R_hand @ R_end_new.T
+      for name, rot in rots.items():
+        t = tracks[name]
+        frame = t.frames[min(f, len(t.frames) - 1)].astype(np.float64)
+        if anim.version == 1:
+          m = frame.reshape(4, 4)
+          _r, _t, scale = _split(m)
+          m[:3, :3] = rot * scale[:, None]
+          t.frames[min(f, len(t.frames) - 1)] = m.reshape(16).astype(np.float32)
+        else:
+          frame[0:4] = _quaternion(rot)
+          t.frames[min(f, len(t.frames) - 1)] = frame.astype(np.float32)
+      if f == mid and out.knh is not None and frames is not None:
+        for n, _w, _p in out.knh.walk():
+          if n.name in rots:
+            m = n.matrix.astype(np.float64)
+            _r, _t, scale = _split(m)
+            m[:3, :3] = rots[n.name] * scale[:, None]
+            n.matrix = m.astype(np.float32)
+    report[side] = worst
+  return out, report
+
+
+GRIP = {'L': ('DRIVER:HAND_Middle1', 'DRIVER:HAND_Index1'),
+        'R': ('DRIVER:HAND_Middle4', 'DRIVER:HAND_Index4')}
+
+
+def wheel_rim_points(car_model):
+  """Vertices of STEER_HR and everything under it, in car model space."""
+  pts = []
+  for node, world, _p in car_model.root.walk():
+    if node.name == 'STEER_HR':
+      def rec(n, w):
+        for c in n.children:
+          if c.is_mesh and c.vertices is not None:
+            pts.append(c.vertices['pos'].astype(np.float64) @ w[:3, :3] + w[3, :3])
+          elif c.kind == 1 and c.matrix is not None:
+            rec(c, c.matrix.astype(np.float64) @ w)
+      rec(node, world)
+      break
+  return np.concatenate(pts) if pts else np.zeros((0, 3))
+
+
+def place_on_rim(car_driver, driver_model, wheel, rim_points, inset=0.012):
+  """Offsets (wheel axes, metres) that put each hand's middle knuckle on the
+  rim at straight ahead: same angle around the axis as now, at the rim's
+  outer edge in that direction minus `inset`, in the rim's own plane."""
+  anim = car_driver.steer_anim()
+  if anim is None or not len(rim_points):
+    return {}
+  world = car_driver.pose(driver_model, anim.frame_count // 2)
+  local = (rim_points - wheel.centre) @ wheel.axes.T
+  ang = np.arctan2(local[:, 1], local[:, 0])
+  rad = np.hypot(local[:, 0], local[:, 1])
+  out = {}
+  for side, names in GRIP.items():
+    name = next((n for n in names if n in world), None)
+    if name is None:
+      continue
+    g = (world[name][3, :3] - wheel.centre) @ wheel.axes.T
+    a = math.atan2(g[1], g[0])
+    near = np.abs((ang - a + math.pi) % (2 * math.pi) - math.pi) < math.radians(12)
+    if near.sum() < 3:
+      continue
+    edge = np.percentile(rad[near], 98)
+    ring = near & (rad > edge - 0.05)
+    depth = float(np.median(local[ring, 2])) if ring.any() else 0.0
+    r = max(edge - inset, 0.02)
+    target = np.array([math.cos(a) * r, math.sin(a) * r, depth])
+    out[side] = target - g
+  return out

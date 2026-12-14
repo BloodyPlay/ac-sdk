@@ -181,3 +181,82 @@ def test_driver_window_in_editor(tmp_path, monkeypatch):
     editor._set_dirty(False)
     editor.close()
     app.processEvents()
+
+
+def _arm_rig():
+  """DRIVER:DRIVER > Clave_L > Arm_L > ForeArm_L > ForeArm_END_L > HAND_L >
+  HAND_Middle1, plus a steer animation (5 frames) that keys every bone."""
+  chain = [('DRIVER:RIG_Clave_L', (0.2, 0.5, 0.0)),
+           ('DRIVER:RIG_Arm_L', (0.1, 0.0, 0.0)),
+           ('DRIVER:RIG_ForeArm_L', (0.0, -0.30, 0.05)),
+           ('DRIVER:RIG_ForeArm_END_L', (0.0, 0.0, 0.12)),
+           ('DRIVER:RIG_HAND_L', (0.0, 0.0, 0.12)),
+           ('DRIVER:HAND_Middle1', (0.0, 0.0, 0.08))]
+  node = None
+  for name, t in reversed(chain):
+    node = kn5.Node(kn5.NODE, name, matrix=_m(t),
+                    children=[node] if node is not None else [])
+  root = kn5.Node(kn5.NODE, 'DRIVER:DRIVER', matrix=_m((0, 0, 0)), children=[node])
+  model = kn5.KN5(root=kn5.Node(kn5.NODE, 'FBX: d', matrix=_m((0, 0, 0)),
+                                children=[root]), materials=[])
+  tracks = [driver.AnimTrack('DRIVER:DRIVER', np.tile(
+    [0, 0, 0, 1, 0.4, 0.0, 0.0, 1, 1, 1], (5, 1)).astype(np.float32))]
+  for name, t in chain[:-1]:
+    tracks.append(driver.AnimTrack(name, np.tile(
+      [0, 0, 0, 1, *t, 1, 1, 1], (5, 1)).astype(np.float32)))
+  knh = driver.KnhNode('DRIVER:DRIVER', _m((0.4, 0, 0)))
+  cd = driver.CarDriver('', knh=knh, anims={'steer.ksanim': driver.KsAnim(2, tracks)},
+                        steer='steer.ksanim')
+  return cd, model
+
+
+def test_fit_hands_reaches_turns_and_keeps_bones():
+  cd, model = _arm_rig()
+  wheel = driver.Wheel(np.array([0.7, 0.3, 0.35]), np.identity(3), lock=90)
+  offset = np.array([0.0, 0.05, 0.04])
+  new, report = driver.fit_hands(cd, model, wheel, {'L': offset})
+  assert report['L'] == pytest.approx(0, abs=1e-9)
+  hand, arm, fore = 'DRIVER:RIG_HAND_L', 'DRIVER:RIG_Arm_L', 'DRIVER:RIG_ForeArm_L'
+  for f in range(5):
+    a, b = cd.pose(model, f), new.pose(model, f)
+    want = a[hand][3, :3] + offset @ wheel.rotation(f, 5)
+    np.testing.assert_allclose(b[hand][3, :3], want, atol=1e-5)
+    for x, y in ((arm, fore), (fore, hand)):
+      assert np.linalg.norm(b[x][3, :3] - b[y][3, :3]) == pytest.approx(
+        np.linalg.norm(a[x][3, :3] - a[y][3, :3]), abs=1e-6)
+    np.testing.assert_allclose(b[hand][:3, :3], a[hand][:3, :3], atol=1e-5)
+    np.testing.assert_allclose(b[arm][3, :3], a[arm][3, :3], atol=1e-6)  # shoulder
+  # the original is untouched
+  assert cd.anims['steer.ksanim'].track(arm).frames[0][3] == 1
+
+
+def test_hold_keeps_the_grip_on_the_turning_wheel():
+  cd, model = _arm_rig()
+  wheel = driver.Wheel(np.array([0.7, 0.3, 0.35]), np.identity(3), lock=45)
+  offset = np.array([0.0, 0.02, 0.02])
+  new, _report = driver.fit_hands(cd, model, wheel, {'L': offset}, hold=True)
+  grip = 'DRIVER:HAND_Middle1'
+  rel = [(new.pose(model, f)[grip][3, :3] - wheel.centre) @
+         wheel.rotation(f, 5).T for f in range(5)]
+  for r in rel[1:]:
+    np.testing.assert_allclose(r, rel[0], atol=1e-4)    # rigid with the wheel
+
+
+def test_out_of_reach_is_reported():
+  cd, model = _arm_rig()
+  wheel = driver.Wheel(np.array([0.7, 0.3, 0.35]), np.identity(3))
+  _new, report = driver.fit_hands(cd, model, wheel, {'L': (1.0, 0, 0)},
+                                  frames=[2])
+  assert report['L'] > 0.3
+
+
+def test_place_on_rim_puts_the_knuckle_on_the_rim():
+  cd, model = _arm_rig()
+  wheel = driver.Wheel(np.array([0.7, 0.3, 0.35]), np.identity(3))
+  t = np.linspace(0, 2 * np.pi, 720)
+  rim = np.c_[0.17 * np.cos(t), 0.17 * np.sin(t), np.full_like(t, -0.05)] + wheel.centre
+  offsets = driver.place_on_rim(cd, model, wheel, rim, inset=0.0)
+  new, _ = driver.fit_hands(cd, model, wheel, offsets, frames=[2])
+  g = new.pose(model, 2)['DRIVER:HAND_Middle1'][3, :3] - wheel.centre
+  assert np.hypot(g[0], g[1]) == pytest.approx(0.17, abs=2e-3)
+  assert g[2] == pytest.approx(-0.05, abs=2e-3)
