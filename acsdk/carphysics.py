@@ -192,13 +192,16 @@ def front_sign_of(report) -> int:
 
 def mesh_offsets(model, report, layout) -> dict:
   """id(mesh node) -> world offset that moves each WHEEL_/SUSP_ subtree
-  from where the model has it to where the physics puts it.
+  from where the model has it to where the physics puts it, for the model
+  as Export KN5 writes it (carbase.prepare_export):
 
-  Matches what Export KN5 writes (carcheck.prepare_wheels): wheel meshes
-  that still sit in SUSP_ go with WHEEL_, WHEEL_ is taken at the centre of
-  its tyre rather than at the empty's own origin, and SUSP_ at that
-  wheel centre. Using the raw origins left the preview tyres off the
-  physics tyres whenever the empties were not centred in the 3D editor."""
+  - a car with an empty WHEEL_ gets the full wheel repair: tyre meshes left
+    in SUSP_ go with WHEEL_, WHEEL_ is centred on its tyre and SUSP_ on it;
+  - otherwise pivots away from the tyre centre are moved to it, sideways
+    offsets up to 20 mm are kept (carcheck.pivot_plan).
+
+  The game moves the pivot to the physics position, so the tyre lands
+  wherever it sits relative to that pivot."""
   from . import carcheck
   out = {}
   if layout is None or not layout.ok:
@@ -209,34 +212,40 @@ def mesh_offsets(model, report, layout) -> dict:
     world = worlds.get(id(slot.node))
     return [] if world is None else list(carcheck._subtree_meshes(slot.node, world))
 
+  def usable(slot):
+    return slot is not None and slot.found and slot.is_dummy and \
+      slot.position is not None
+
+  full = any(usable(report.slot(f'WHEEL_{c}')) and
+             not report.slot(f'WHEEL_{c}').meshes for c in CORNERS)
+  plan = {} if full else carcheck.pivot_plan(model, report)
   for c in CORNERS:
     wheel = report.slot(f'WHEEL_{c}')
     susp = report.slot(f'SUSP_{c}')
-    wheel_ok = wheel is not None and wheel.found and wheel.is_dummy and \
-      wheel.position is not None
-    susp_ok = susp is not None and susp.found and susp.is_dummy and \
-      susp.position is not None
+    wheel_ok, susp_ok = usable(wheel), usable(susp)
     wheel_meshes = subtree(wheel) if wheel_ok else []
     susp_meshes = subtree(susp) if susp_ok else []
-    if wheel_ok and not wheel_meshes and susp_ok:
-      moving = {id(n) for n in carcheck.wheel_mesh_candidates(model, c)}
-      if moving:
+    if full:
+      if wheel_ok and not wheel_meshes and susp_ok:
+        moving = {id(n) for n in carcheck.wheel_mesh_candidates(model, c)}
         sw = worlds.get(id(susp.node))
         moved = []
         for n in susp.node.children:
           if id(n) in moving:
-            moved += list(carcheck._subtree_meshes(n, sw if n.is_mesh else
-                                                   worlds.get(id(n), sw)))
-        wheel_meshes = moved
+            moved += list(carcheck._subtree_meshes(
+              n, sw if n.is_mesh else worlds.get(id(n), sw)))
         ids = {id(m) for m, _w in moved}
+        wheel_meshes = moved
         susp_meshes = [(m, w) for m, w in susp_meshes if id(m) not in ids]
-    wheel_ref = None
-    if wheel_ok:
-      box = carcheck._mesh_bbox(wheel_meshes)
-      wheel_ref = (box[0] + box[1]) / 2 if box is not None else wheel.position
-    susp_ref = None
-    if susp_ok:
-      susp_ref = wheel_ref if wheel_ref is not None else susp.position
+      wheel_ref = None
+      if wheel_ok:
+        box = carcheck._mesh_bbox(wheel_meshes)
+        wheel_ref = (box[0] + box[1]) / 2 if box is not None else wheel.position
+      susp_ref = (wheel_ref if wheel_ref is not None else susp.position) \
+        if susp_ok else None
+    else:
+      wheel_ref = plan.get(wheel.name, wheel.position) if wheel_ok else None
+      susp_ref = plan.get(susp.name, susp.position) if susp_ok else None
     for slot_name, ref, meshes in ((f'SUSP_{c}', susp_ref, susp_meshes),
                                    (f'WHEEL_{c}', wheel_ref, wheel_meshes)):
       target = layout.positions.get(slot_name)

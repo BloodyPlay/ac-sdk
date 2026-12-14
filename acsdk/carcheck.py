@@ -486,6 +486,56 @@ def move_wheel_meshes(model, corner, nodes=None):
   return moved
 
 
+AXIS_TOLERANCE = 0.005    # m: pivots further off the wheel axis are moved
+SIDE_TOLERANCE = 0.02     # m: larger sideways pivot offsets are moved too
+                          # (the same limit as the warning in analyze())
+
+
+def pivot_plan(model, report=None):
+  """Where Export KN5 moves the WHEEL_/SUSP_ pivots of a car whose wheels
+  already hold their meshes: name -> new world position.
+
+  The game puts each pivot at the physics wheel position, so a pivot away
+  from its tyre centre puts the tyre beside the physics tyre (and off the
+  axis it wobbles). WHEEL_ goes onto the tyre axis; sideways it moves only
+  when off by more than SIDE_TOLERANCE, so a small intended offset stays.
+  SUSP_ goes to the (new) WHEEL_ pivot, where the game puts it, by the
+  same limits. Only the
+  pivots move: the meshes stay where they are in the model."""
+  report = report or analyze(model)
+  plan = {}
+  for c in CORNERS:
+    w = report.slot(f'WHEEL_{c}')
+    if not (w and w.found and w.is_dummy and w.position is not None and
+            w.bbox is not None):
+      continue
+    centre = w.center
+    wheel = w.position.copy()
+    if np.hypot(*(centre[1:] - wheel[1:])) > AXIS_TOLERANCE:
+      wheel[1:] = centre[1:]
+    if abs(centre[0] - wheel[0]) > SIDE_TOLERANCE:
+      wheel[0] = centre[0]
+    if np.linalg.norm(wheel - w.position) > 1e-6:
+      plan[w.name] = wheel
+    s = report.slot(f'SUSP_{c}')
+    if s and s.found and s.is_dummy and s.position is not None and (
+        np.hypot(*(wheel[1:] - s.position[1:])) > AXIS_TOLERANCE or
+        abs(wheel[0] - s.position[0]) > SIDE_TOLERANCE):
+      plan[s.name] = wheel.copy()
+  return plan
+
+
+def centre_pivots_on_axes(model):
+  """Applies pivot_plan(). Returns a list of what was done."""
+  done = []
+  for name, target in pivot_plan(model).items():
+    before = analyze(model).slot(name).position
+    if recentre_dummy(model, name, target):
+      done.append('{}: pivot moved {:.0f} mm to the tyre centre'.format(
+        name, float(np.linalg.norm(target - before)) * 1000))
+  return done
+
+
 def prepare_wheels(model):
   """One-click wheel fix: moves tyre/rim meshes that sit in SUSP_ into the
   empty WHEEL_, puts every WHEEL_ at the centre of its tyre, and SUSP_ at

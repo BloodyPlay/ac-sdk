@@ -328,8 +328,9 @@ def _fit_clean(car, files, model, pos, bounds, s):
 def prepare_export(model, *, car=False, fit=False):
   """Repair empty wheels before writing. Never mutate the caller on failure.
 
-  Ordinary saves preserve intentional pivot offsets on healthy cars. Building
-  a base requests full centring and validation, including the cockpit.
+  Ordinary saves move WHEEL_/SUSP_ pivots that are away from the tyre centre
+  to it (carcheck.pivot_plan); sideways offsets up to 20 mm are kept. Building a base
+  requests full centring and validation, including the cockpit.
   """
   from copy import deepcopy
   names = {f'WHEEL_{c}' for c in carcheck.CORNERS}
@@ -343,6 +344,12 @@ def prepare_export(model, *, car=False, fit=False):
   if fit or any(not report.slot(name).meshes for name in names):
     model = deepcopy(model)
     notes = carcheck.prepare_wheels(model)
+    report = carcheck.analyze(model)
+  elif carcheck.pivot_plan(model, report):
+    # Pivots away from the tyre centre put the tyres beside the physics
+    # wheels in the game (carcheck.pivot_plan).
+    model = deepcopy(model)
+    notes = carcheck.centre_pivots_on_axes(model)
     report = carcheck.analyze(model)
 
   errors = [f'{issue.target}: {issue.message}' for issue in report.issues

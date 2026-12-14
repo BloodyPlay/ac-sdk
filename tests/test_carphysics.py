@@ -126,3 +126,67 @@ def test_align_moves_tyres_left_in_susp_with_the_wheel(tmp_path):
   offsets = carphysics.mesh_offsets(model, report, lay)
   np.testing.assert_allclose(_tyre_centre(model, offsets, 'TYRE_LF'),
                              lay.positions['WHEEL_LF'], atol=1e-5)
+
+
+def _all_mesh_world(model, offsets):
+  out = {}
+  for n, w, _p in model.meshes():
+    pos = n.vertices['pos'].astype(np.float64) @ w[:3, :3] + w[3, :3]
+    out[n.name] = (pos + offsets.get(id(n), 0)).mean(axis=0)
+  return out
+
+
+def _offset_car(kind):
+  from tests.test_carcheck import _car, _dummy
+  if kind == 'off_axis':
+    model = _car(offset_lf=(0, 0.04, -0.17))
+  elif kind == 'sideways':
+    model = _car(offset_lf=(0.015, 0, 0))      # small, intended: kept
+  elif kind == 'far_sideways':
+    model = _car(offset_lf=(-0.169, 0, 0))     # the SL roadster case
+  else:   # tyre left in SUSP, WHEEL empty
+    model = _car()
+    nodes = {n.name: n for n, _w, _p in model.root.walk()}
+    tyre = nodes['TYRE_LF']
+    nodes['WHEEL_LF'].children.remove(tyre)
+    nodes['SUSP_LF'].children.append(tyre)
+  # a caliper in SUSP_LF, and SUSP_LF pivot off the axis like WHEEL_LF
+  from acsdk import convert
+  pos, n, uv, idx = __import__('tests.test_carcheck', fromlist=['_cyl'])._cyl(0.1, 0.05)
+  nodes = {x.name: x for x, _w, _p in model.root.walk()}
+  nodes['SUSP_LF'].children.append(
+    convert.make_mesh_node('CALIPER_LF', pos + [0, 0.2, 0], n, uv, idx, 0))
+  return model
+
+
+import pytest
+
+
+@pytest.mark.parametrize('kind', ['off_axis', 'sideways', 'far_sideways', 'empty_wheel'])
+def test_preview_matches_exported_model(tmp_path, kind):
+  """What the viewport shows for the open model is what the game shows for
+  the KN5 that Export writes."""
+  from acsdk import carbase, carcheck
+  (tmp_path / 'suspensions.ini').write_text(SUSP)
+  (tmp_path / 'car.ini').write_text(CAR)
+  model = _offset_car(kind)
+  exported, _notes = carbase.prepare_export(model)
+
+  def shown(m):
+    r = carcheck.analyze(m)
+    lay = carphysics.load_layout(str(tmp_path), carphysics.front_sign_of(r),
+                                 with_sag=False)
+    return _all_mesh_world(m, carphysics.mesh_offsets(m, r, lay)), lay
+
+  before, lay = shown(model)
+  after, _ = shown(exported)
+  for name in after:
+    np.testing.assert_allclose(before[name], after[name], atol=1e-5,
+                               err_msg=name)
+  tyre = after['TYRE_LF']
+  target = lay.positions['WHEEL_LF']
+  if kind == 'sideways':
+    # intended sideways pivot offset is kept
+    np.testing.assert_allclose(tyre, target + [0.015, 0, 0], atol=1e-5)
+  else:
+    np.testing.assert_allclose(tyre, target, atol=1e-5)
