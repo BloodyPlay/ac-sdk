@@ -100,3 +100,32 @@ def test_missing_samplers_on_export_match_the_viewport():
   assert convert.maps_default(saved.materials[1]) == 0.0
   again, notes = carbase.prepare_export(saved)
   assert again is saved and notes == []
+
+
+def test_colour_dialog_lifts_picks_from_near_black():
+  import os, sys
+  pytest = __import__('pytest')
+  pytest.importorskip('PySide6')
+  from PySide6 import QtGui, QtWidgets
+  from acsdk.ui.panels import lift_dark_picks
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+  start = QtGui.QColor('#100307')                 # value 16: reads as black
+  dialog = QtWidgets.QColorDialog(start)
+  dialog.setOption(QtWidgets.QColorDialog.DontUseNativeDialog)
+  lift_dark_picks(dialog)
+  seen = []
+  dialog.currentColorChanged.connect(lambda c: seen.append(c.name()))
+  # A click in the hue square: new hue/saturation, brightness kept at 16
+  dialog.setCurrentColor(QtGui.QColor.fromHsv(0, 255, start.value()))
+  assert dialog.currentColor().value() == 200
+  assert dialog.currentColor().hsvHue() == 0
+  # The user lowers the brightness on purpose: later picks keep it
+  dialog.setCurrentColor(QtGui.QColor.fromHsv(0, 255, 20))
+  dialog.setCurrentColor(QtGui.QColor.fromHsv(120, 255, 20))
+  assert dialog.currentColor().value() == 20
+  # A colour that opened bright is never touched
+  bright = QtWidgets.QColorDialog(QtGui.QColor('#c01010'))
+  lift_dark_picks(bright)
+  bright.setCurrentColor(QtGui.QColor.fromHsv(200, 255, QtGui.QColor('#c01010').value()))
+  assert bright.currentColor().value() == QtGui.QColor('#c01010').value()
+  dialog.deleteLater(); bright.deleteLater(); app.processEvents()

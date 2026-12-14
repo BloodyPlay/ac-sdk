@@ -337,6 +337,42 @@ class PropertyDelegate(QtWidgets.QStyledItemDelegate):
     super().destroyEditor(editor, index)
 
 
+DARK_VALUE = 48     # HSV value (0-255) below which a colour reads as black
+LIFTED_VALUE = 200
+
+
+def lift_dark_picks(dialog):
+  """In QColorDialog a click in the hue/saturation square keeps the current
+  brightness. Opened on a near-black colour, every pick then stays near
+  black and the colour seems not to change. While the brightness is still
+  the one the dialog opened with and that is below DARK_VALUE, a change of
+  hue or saturation also lifts the brightness to LIFTED_VALUE. Once the
+  user moves the brightness themselves, picks are left as they are."""
+  start = dialog.currentColor()
+  state = {'last': QtGui.QColor(start), 'busy': False}
+
+  def changed(colour):
+    if state['busy']:
+      return
+    last = state['last']
+    state['last'] = QtGui.QColor(colour)
+    if colour.value() != start.value() or start.value() >= DARK_VALUE:
+      return
+    if colour.hsvHue() == last.hsvHue() and \
+        colour.hsvSaturation() == last.hsvSaturation():
+      return
+    lifted = QtGui.QColor.fromHsv(max(colour.hsvHue(), 0), colour.hsvSaturation(),
+                                  LIFTED_VALUE, colour.alpha())
+    state['busy'] = True
+    try:
+      dialog.setCurrentColor(lifted)
+    finally:
+      state['busy'] = False
+    state['last'] = QtGui.QColor(lifted)
+  dialog.currentColorChanged.connect(changed)
+  return changed
+
+
 class MaterialPanel(QtWidgets.QWidget):
   """Edits a kn5.Material. Emits `changed(kind)`: 'name', 'shader',
   'render' (blend/alpha/textures) or 'values'."""
@@ -490,6 +526,7 @@ class MaterialPanel(QtWidgets.QWidget):
     dialog.setWindowTitle('Diffuse colour — ' + self.material.name)
     dialog.setOption(QtWidgets.QColorDialog.DontUseNativeDialog)
     dialog.setOption(QtWidgets.QColorDialog.ShowAlphaChannel)
+    lift_dark_picks(dialog)
     dialog.currentColorChanged.connect(
       lambda colour: self.colour_preview.emit(self.material, colour.getRgbF()))
     try:
