@@ -2,6 +2,7 @@
 
 Read this first if you are an AI agent (Codex, Claude, …) or a developer
 continuing the work. Keep it updated at the end of every work session.
+Agents: rules and how to run the tests are in `AGENTS.md`.
 
 ## Goal
 
@@ -20,11 +21,12 @@ acsdk/
   convert.py   Scene -> KN5 (materials, textures, nodes, tangents, 65535 split)
   shaders.py   AC shader presets (samplers, properties, defaults, hints)
   project.py   Per-model settings saved as <file>.fbx.acsdk.json
-  viewer.py    OpenGL viewport with AC-style shading (see its docstring):
-               ksAmbient/ksDiffuse/ksSpecular/EXP, txNormal, txMaps,
-               fresnel sky reflections (isAdditive), ksEmissive, alpha,
-               shadow map, sky + ground, ACES tonemap. Missing textures
-               show a black/magenta checker. Material values are read live.
+  viewer.py    OpenGL viewport. Default "game-like" shading fitted to
+               in-game shots (texture values as is, strong ambient, sky
+               sheen on non-reflective materials, AC glass: colour added,
+               alpha hides what is behind; back-face culling); the older
+               physically based look is a View toggle. Also the posed
+               driver, ghost tyres, picking. Material values read live.
   ui/editor.py Main window: docks Scene / Materials / Textures / Properties /
                Issues, File actions, import dialog, dark theme
   ui/panels.py NodePanel, MaterialPanel, TexturePanel
@@ -49,11 +51,26 @@ acsdk/
   ui/save_car.py     Save car mod dialog
   kseditor.py  Reads ksEditor's <model>.fbx.ini (materials, node flags) and
                loads its textures from texture/ next to the FBX
+  datarepair.py  Repairs unpacked car data/ at export from fitted defaults
+               (missing keys/files, LUT/RTO references, colliders)
+  universal.py Universal car base fitted to the model
+  wheelsetup.py  Wheel offset / track / BASEY / body offset values
+               (car.ini, suspensions.ini) edited in memory, saved with .bak
+  driver.py    driver_base_pos.knh + .ksanim read/write (byte-exact), pose
+               and skinning of content/driver models, moving the driver,
+               hand fitting to STEER_HR (two-bone IK over every frame)
+  orient.py    Fix inside-out surfaces: bake mirrored node matrices into
+               geometry, GPU visibility test from 42 directions, flip pieces
+  pbr.py       Roughness/metallic/… controls mapped onto AC shader values,
+               plain-language meanings of shader properties
+  ui/wheel_window.py   Car > Wheel placement (live preview)
+  ui/driver_window.py  Car > Driver position (move, hands on the wheel)
+  ui/export_report.py  Export report dialog
   validate.py  Model checks (Codex)
   __main__.py  CLI: convert / info / validate (Codex)
-tests/       pytest suite, 52 tests; set ASSIMP_FBX_DIR for FBX reference tests
+tests/       pytest suite (116 pass, 4 need ASSIMP_FBX_DIR); GUI/GL tests
+             need a display: xvfb-run (see AGENTS.md)
 ac_sdk_editor.py   launcher (also: python -m acsdk.ui [file])
-tests/         (planned) pytest suite
 ```
 
 ## Status
@@ -177,4 +194,36 @@ moppius/blender-assetto-corsa-tools (Python writer).
   default in Build car base and Save car mod). Collider.kn5 now Kunos-like
   (two NODEs, shader GL, per-face verts); colliders.ini = 10 cm floor plate
   like Kunos. Reference: ks_mazda_miata data.acd/collider read (not stored).
-
+- 2026-12-14 (earlier, before 12:35): viewport picking and bulk material
+  assignment, live shader sliders, colour picker for generated diffuse
+  textures, universal base, wheel repair before save, data repair and
+  legacy collider refit on export, export to LOD_0 with timestamped KN5
+  backups (4008fbe). The user confirmed the car loads and drives.
+- 2026-12-14 (Claude, 12:35-17:50; 17 commits up to aea9a1c). Verified on
+  the user's real files (KN5, data/, driver files staged read-only) and by
+  rendering the real model headless under xvfb:
+  - Colour edits showed the old colour: the texture decode cache keyed on
+    id(bytes), reused for same-size buffers. Now keyed on the bytes.
+  - Wheels in game sat 17 cm inside the arches: WHEEL_/SUSP_ pivots were
+    169 mm outside the tyre centres and export only repaired cars with an
+    empty WHEEL_. Export now moves pivots (carcheck.pivot_plan); the Align
+    preview shows the exported result (tyres on physics within 1 mm).
+  - Car > Wheel placement (wheelsetup.py): wheel offset, track, BASEY,
+    body offset/pitch with live preview.
+  - Driver: shown in the viewport (skinned, posed from knh + steer.ksanim),
+    Car > Driver position moves it (DRIVER:DRIVER in knh and every
+    animation) and fits the hands to STEER_HR (IK, Place on rim, Hold the
+    rim). The test car's steer animation was made for another wheel.
+  - Paint matte in game: ksPerPixelMultiMap without txMaps reads 0. Export
+    binds neutral txNormal everywhere and white txMaps for paint; the
+    viewport draws unbound maps like the game.
+  - Car > Fix inside-out surfaces (orient.py) and back-face culling in the
+    viewport; 82 mirrored nodes on the test car (right wheels).
+  - Only the newest 3 timestamped KN5 backups are kept (File menu sets N).
+  - Colour dialog: dark colours no longer stuck black; Opacity sliders.
+  - Material panel: Simple controls (pbr.py) and a Meaning column; search
+    popup in material pickers.
+  - Viewport shading fitted to in-game screenshots (gamma-space lighting,
+    strong ambient, sky sheen, AC glass); Issues warns about light glass.
+  Not yet confirmed in game: hand fitting, inside-out fix, glass. Open
+  items are listed in AGENTS.md.
