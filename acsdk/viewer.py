@@ -382,6 +382,7 @@ uniform float uKsAmbient, uKsDiffuse, uKsSpecular, uKsSpecularExp;
 uniform vec3 uEmissive;
 uniform bool uReflective, uAdditive;
 uniform bool uGameShading;
+uniform float uSheen;
 uniform float uFresnelC, uFresnelExp, uFresnelMax;
 uniform vec3 uEye;
 uniform float uGroundSize;
@@ -456,6 +457,14 @@ void main() {
     albedo = mix(vec3(0.20), vec3(0.28), line);
   }
   vec3 col = albedo * (ambCol * uKsAmbient + sunCol * uKsDiffuse * ndl * sh);
+  vec3 litPart = col;
+  if (game && !uReflective) {
+    // The game also reflects the sky a little on materials without their
+    // own reflection settings, which
+    // lifts black parts to grey in daylight (tyres ~0.27, a #262626 roof
+    // ~0.48 in an in-game shot); less facing down, under the car.
+    col += uSheen * mix(0.25, 1.0, 0.5 + 0.5 * n.y) * mix(0.6, 1.0, sh);
+  }
   float ex = max(uKsSpecularExp * (uHasMaps ? max(maps.g, 0.05) : 1.0), 1.0);
   col += sunCol * uKsSpecular * maps.r * pow(max(dot(n, h), 0.0), ex) * sh * ndl;
   col += sunCol * uSunSpec * maps.r * pow(max(dot(n, h), 0.0), max(uSunExp, 1.0)) * sh * ndl;
@@ -466,6 +475,16 @@ void main() {
     f = clamp(f, 0.0, uFresnelMax) * maps.b;
     vec3 env = sky(reflect(-v, n)) * mix(0.55, 1.0, sh);
     if (game) env = tonemap(env) * 0.75;   // a track cubemap, in display values
+    if (game && uBlend) {
+      // AC glass: the lit colour is see-through (texture alpha), the
+      // highlight and the reflection go on top at full strength, which
+      // makes windows milky at an angle against a bright sky.
+      vec3 over = col - litPart + env * f;
+      vec3 glass = acDisplay((litPart + albedo * uEmissive) * base.a + over);
+      if (uHighlight) glass = mix(glass, vec3(1.0, 0.55, 0.12) * max(base.a, 0.6), 0.45);
+      fragColor = vec4(glass, clamp(base.a, 0.0, 1.0));
+      return;
+    }
     col = uAdditive ? col + env * f : mix(col, env, f);
   }
   col += albedo * uEmissive;
@@ -606,6 +625,7 @@ class ModelView(QOpenGLWidget):
     self.show_driver = True
     self.cull_back = True       # hide back faces, as the game does
     self.game_shading = True    # light like AC (gamma values, strong ambient)
+    self.sheen = 0.24           # sky reflection on every material (game mode)
     self.yaw = math.radians(35)
     self.pitch = math.radians(14)
     self.distance = 5.0
@@ -936,6 +956,7 @@ class ModelView(QOpenGLWidget):
     GL.glUniform1i(loc('uDetail'), 4)
     GL.glUniform1i(loc('uLit'), int(self.lit))
     GL.glUniform1i(loc('uGameShading'), int(self.game_shading))
+    GL.glUniform1f(loc('uSheen'), self.sheen)
     use_shadow = self.shadows and self.lit and self._shadow_tex is not None
     GL.glUniform1i(loc('uShadows'), int(use_shadow))
     GL.glActiveTexture(GL.GL_TEXTURE3)
@@ -1048,6 +1069,12 @@ class ModelView(QOpenGLWidget):
     GL.glUniform3f(loc('uEmissive'), *[float(x) for x in ev])
     has_fresnel = m is not None and m.prop('fresnelMaxLevel') is not None
     GL.glUniform1i(loc('uReflective'), int(has_fresnel))
+    if m is not None and m.blend == kn5.BLEND_ALPHA:
+      # The shader returns premultiplied colour for game-like glass.
+      if self.game_shading and has_fresnel and self.lit:
+        GL.glBlendFunc(GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+      else:
+        GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
     GL.glUniform1i(loc('uAdditive'), int(_prop(m, 'isAdditive', 0.0) > 0.5))
     GL.glUniform1f(loc('uFresnelC'), _prop(m, 'fresnelC', 0.0))
     GL.glUniform1f(loc('uFresnelExp'), _prop(m, 'fresnelEXP', 5.0))
