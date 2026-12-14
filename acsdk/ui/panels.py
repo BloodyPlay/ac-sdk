@@ -8,7 +8,7 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 
-from .. import convert, kn5, shaders
+from .. import convert, kn5, pbr, shaders
 from ..viewer import decode_texture
 
 
@@ -219,7 +219,7 @@ class PropertyTable(QtWidgets.QTableWidget):
   finished = QtCore.Signal()
 
   def __init__(self):
-    super().__init__(0, 3)
+    super().__init__(0, 4)
     self._drag = None
     self.setMouseTracking(True)
     self.setEditTriggers(QtWidgets.QAbstractItemView.DoubleClicked |
@@ -445,6 +445,23 @@ class MaterialPanel(QtWidgets.QWidget):
     tl.addLayout(row)
     lay.addWidget(tb)
 
+    # Simple controls
+    from .wheel_window import ValueRow
+    sb = QtWidgets.QGroupBox('Simple')
+    sl = QtWidgets.QFormLayout(sb)
+    self.simple = {}
+    for key, label, tip, _needs in pbr.CONTROLS:
+      row = ValueRow(0, 100, '%', decimals=0, scale=100, step=1)
+      row.setToolTip(tip)
+      row.edited.connect(lambda v, k=key: self._simple_edited(k, v))
+      lbl = QtWidgets.QLabel(label)
+      lbl.setToolTip(tip)
+      self.simple[key] = row
+      sl.addRow(lbl, row)
+    self.simple_note = _muted('')
+    sl.addRow(self.simple_note)
+    lay.addWidget(sb)
+
     # Properties
     pb = QtWidgets.QGroupBox('Shader properties')
     pl = QtWidgets.QVBoxLayout(pb)
@@ -452,9 +469,14 @@ class MaterialPanel(QtWidgets.QWidget):
     self.props.verticalHeader().setDefaultSectionSize(max(32, self.props.fontMetrics().height() + 14))
     self.props.preview.connect(self._preview_property)
     self.props.finished.connect(lambda: self.preview.emit(None, None))
-    self.props.setHorizontalHeaderLabels(['Property', 'Value', 'Colour (C)'])
-    self.props.horizontalHeader().setSectionResizeMode(
-      0, QtWidgets.QHeaderView.Stretch)
+    self.props.setHorizontalHeaderLabels(['Property', 'Value', 'Colour (C)',
+                                          'Meaning'])
+    header = self.props.horizontalHeader()
+    header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+    header.setSectionResizeMode(1, QtWidgets.QHeaderView.Interactive)
+    header.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
+    header.setSectionResizeMode(3, QtWidgets.QHeaderView.Stretch)
+    self.props.setColumnWidth(1, 110)
     self.props.verticalHeader().hide()
     self.props.setMinimumHeight(200)
     delegate = PropertyDelegate(self.props)
@@ -589,10 +611,16 @@ class MaterialPanel(QtWidgets.QWidget):
                      'Double-click to type. Esc cancels.')
       col = QtWidgets.QTableWidgetItem(', '.join(f'{x:g}' for x in p.c))
       col.setToolTip('Value C (3 numbers), used as a colour by ksEmissive.')
+      meaning = QtWidgets.QTableWidgetItem(pbr.MEANINGS.get(p.name, ''))
+      meaning.setFlags(meaning.flags() & ~Qt.ItemIsEditable)
+      if hint:
+        meaning.setToolTip(hint)
       self.props.setItem(r, 0, name)
       self.props.setItem(r, 1, val)
       self.props.setItem(r, 2, col)
+      self.props.setItem(r, 3, meaning)
     self.props.blockSignals(False)
+    self._fill_simple()
 
   # Edits
   def _name_changed(self):
@@ -670,7 +698,7 @@ class MaterialPanel(QtWidgets.QWidget):
     self.preview.emit(self.material, replace(self.material, properties=props))
 
   def _prop_edited(self, item):
-    if self._loading or not self.material or item.column() == 0:
+    if self._loading or not self.material or item.column() in (0, 3):
       return
     prop = self.material.properties[item.row()]
     field = 'a' if item.column() == 1 else 'c'
@@ -682,6 +710,38 @@ class MaterialPanel(QtWidgets.QWidget):
     elif value != old:
       setattr(prop, field, value)
       self.changed.emit('values')
+
+  def _fill_simple(self):
+    if not self.material:
+      return
+    values = pbr.read(self.material)
+    missing = []
+    for key, label, _tip, _needs in pbr.CONTROLS:
+      row = self.simple[key]
+      v = values.get(key)
+      row.setEnabled(v is not None)
+      if v is None:
+        missing.append(label)
+        row.set_value(0.0)
+      elif not row.slider.isSliderDown():
+        row.set_value(v)
+    self.simple_note.setText(
+      ('Not on this shader (no reflection values): ' + ', '.join(missing) +
+       '. Use ksPerPixelReflection or ksPerPixelMultiMap, or Add missing from '
+       'preset.') if missing else
+      'Written into the AC values below; AC cannot blur reflections, so give '
+      'rough materials low Reflections too.')
+
+  def _simple_edited(self, key, value):
+    if self._loading or not self.material:
+      return
+    pbr.write(self.material, key, value)
+    self._loading = True
+    try:
+      self._fill_props()
+    finally:
+      self._loading = False
+    self.changed.emit('values')
 
   def _add_prop(self):
     names = sorted({n for pr in shaders.PRESETS.values()
