@@ -275,6 +275,14 @@ class Editor(QtWidgets.QMainWindow):
                                    'as in the game')
     self.a_show_driver.setCheckable(True)
     self.a_show_driver.setChecked(True)
+    self.a_orient = self._act('Fix inside-out surfaces', self.fix_inside_out,
+                              None, 'Turn surfaces that face into the car the '
+                              'right way out and remove mirrored transforms')
+    self.a_cull = self._act('Hide back faces (as in game)', self._toggle_cull,
+                            None, 'The game draws only the front of each '
+                            'triangle; off = draw both sides')
+    self.a_cull.setCheckable(True)
+    self.a_cull.setChecked(True)
     self.a_save_car = self._act('Save car mod as…', self.save_car_as,
                                 'Ctrl+Shift+S',
                                 'Choose where the car folder is saved')
@@ -307,7 +315,7 @@ class Editor(QtWidgets.QMainWindow):
       m.addSeparator() if a is None else m.addAction(a)
     self.m_view = mb.addMenu('&View')
     for a in (self.a_fit, self.a_tex, self.a_lit, self.a_shadows,
-              self.a_ground, self.a_sky, self.a_wire, self.a_shot):
+              self.a_ground, self.a_sky, self.a_wire, self.a_cull, self.a_shot):
       self.m_view.addAction(a)
     self.m_view.addSeparator()
     m_car = mb.addMenu('&Car')
@@ -316,6 +324,7 @@ class Editor(QtWidgets.QMainWindow):
               self.a_align,
               self.a_sag,
               self.a_ghosts, self.a_show_driver,
+              None, self.a_orient,
               None, self.a_save_car, self.a_open_car, self.a_show_car):
       m_car.addSeparator() if a is None else m_car.addAction(a)
     mb.addMenu('&Help').addAction(self.a_about)
@@ -526,7 +535,7 @@ class Editor(QtWidgets.QMainWindow):
   def _update_actions(self):
     has = self.model is not None
     for a in (self.a_save, self.a_save_car, self.a_export, self.a_fit, self.a_shot,
-              self.a_car):
+              self.a_car, self.a_orient):
       a.setEnabled(has)
     for a in (self.a_data, self.a_wheels, self.a_show_car, self.a_base):
       a.setEnabled(has and self.car is not None)
@@ -1785,6 +1794,46 @@ class Editor(QtWidgets.QMainWindow):
                      [self._driver_note] if self._driver_note else [])
       else:
         w.hide()
+
+  def _toggle_cull(self, on):
+    self.view.cull_back = on
+    self.view.update()
+
+  def fix_inside_out(self):
+    if self.model is None:
+      return
+    from .. import orient
+    keep = orient.animated_nodes(self.car.work_dir if self.car else None)
+    QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
+    try:
+      report = orient.fix_inside_out(self.model, orient.offscreen_render,
+                                     keep=keep)
+    except Exception as exc:
+      QtWidgets.QApplication.restoreOverrideCursor()
+      self._error('Fix inside-out surfaces', f'{exc}\n\n{traceback.format_exc()}')
+      return
+    QtWidgets.QApplication.restoreOverrideCursor()
+    changed = bool(report.flipped or report.unmirrored)
+    if changed:
+      self._set_dirty(True)
+      self._compute_physics(driver=False)
+      self._rebuild_view()
+      self._refresh_issues()
+      self._refresh_car_window()
+    box = QtWidgets.QMessageBox(self)
+    box.setWindowTitle('Fix inside-out surfaces')
+    box.setIcon(QtWidgets.QMessageBox.Information)
+    summary = (f'Turned {len(report.flipped)} surface piece(s) the right way '
+               f'out; moved {len(report.unmirrored)} mirrored transform(s) into '
+               'the geometry.' if changed else 'Nothing to fix: every surface '
+               'seen from outside shows its front.')
+    if changed:
+      summary += ('\n\nNot written yet: Save or Export KN5 writes it. To undo, '
+                  'open the file again without saving.')
+    box.setText(summary)
+    box.setDetailedText('\n'.join(report.lines()))
+    box.exec()
+    self.statusBar().showMessage(summary.split('\n')[0], 10000)
 
   def _toggle_align(self, on):
     self._rebuild_view()

@@ -589,6 +589,7 @@ class ModelView(QOpenGLWidget):
     self.lit = True
     self.show_ghosts = True
     self.show_driver = True
+    self.cull_back = True       # hide back faces, as the game does
     self.yaw = math.radians(35)
     self.pitch = math.radians(14)
     self.distance = 5.0
@@ -933,8 +934,13 @@ class ModelView(QOpenGLWidget):
                if g not in opaque and not g.src.ghost]
     GL.glUniform1i(loc('uGhost'), 0)
     GL.glDisable(GL.GL_BLEND)
+    if self.cull_back:
+      GL.glEnable(GL.GL_CULL_FACE)
+      GL.glCullFace(GL.GL_BACK)
+      GL.glFrontFace(GL.GL_CCW)
     for g in opaque:
       self._draw(GL, loc, g)
+    GL.glDisable(GL.GL_CULL_FACE)
 
     if self.ground and self._ground and not self.wireframe:
       GL.glUniform1i(loc('uGround'), 1)
@@ -949,8 +955,11 @@ class ModelView(QOpenGLWidget):
     GL.glEnable(GL.GL_BLEND)
     GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
     GL.glDepthMask(GL.GL_FALSE)
+    if self.cull_back:
+      GL.glEnable(GL.GL_CULL_FACE)
     for g in blended:
       self._draw(GL, loc, g)
+    GL.glDisable(GL.GL_CULL_FACE)
     if ghosts and self.show_ghosts:
       GL.glUniform1i(loc('uGhost'), 1)
       for g in ghosts:
