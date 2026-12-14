@@ -309,6 +309,14 @@ vec3 sky(vec3 d) {
   c += vec3(1.0, 0.92, 0.8) * (pow(s, 900.0) * 30.0 + pow(s, 12.0) * 0.35);
   return c * 1.25;
 }
+// Assetto Corsa lights in the texture's own (gamma) values, with strong
+// ambient light, and shows the result as it is. Fitted to in-game shots:
+// a white texture with ksAmbient 0.4 in shade reads ~0.48.
+vec3 acDisplay(vec3 c) {
+  vec3 over = max(c - 0.8, 0.0);
+  return min(c, 0.8) + 0.2 * (1.0 - exp(-over / 0.2));
+}
+
 vec3 tonemap(vec3 c) {
   c = c * 0.85;
   vec3 x = (c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14);
@@ -373,6 +381,7 @@ uniform vec4 uBaseColor;
 uniform float uKsAmbient, uKsDiffuse, uKsSpecular, uKsSpecularExp;
 uniform vec3 uEmissive;
 uniform bool uReflective, uAdditive;
+uniform bool uGameShading;
 uniform float uFresnelC, uFresnelExp, uFresnelMax;
 uniform vec3 uEye;
 uniform float uGroundSize;
@@ -406,7 +415,8 @@ void main() {
   vec4 base = uHasDiffuse ? texture(uDiffuse, vUv) : uBaseColor;
   if (uAlphaTest && base.a < uCutoff) discard;
   if (uUseDetail) base.rgb *= texture(uDetail, vUv * uDetailScale).rgb * 2.0;
-  vec3 albedo = pow(base.rgb, vec3(2.2));
+  bool game = uGameShading && !uGround;
+  vec3 albedo = game ? base.rgb : pow(base.rgb, vec3(2.2));
   vec3 n = normalize(vNormal);
   vec3 v = normalize(uEye - vPos);
   if (!gl_FrontFacing) n = -n;
@@ -420,7 +430,7 @@ void main() {
     }
   }
   if (!uLit) {
-    vec3 flatColor = tonemap(albedo * 1.3);
+    vec3 flatColor = game ? albedo : tonemap(albedo * 1.3);
     if (uHighlight) flatColor = mix(flatColor, vec3(1.0, 0.55, 0.12), 0.45);
     fragColor = vec4(flatColor, 1.0);
     return;
@@ -430,11 +440,15 @@ void main() {
   vec3 h = normalize(l + v);
   float ndl = max(dot(n, l), 0.0);
   float sh = shadowAt(n);
-  vec3 sunCol = vec3(1.0, 0.95, 0.88) * 3.0;
-  // AC's ambient light is weak next to the sun: a material lit only by
-  // ksAmbient (ksDiffuse = 0) looks dark in the game.
-  vec3 ambCol = mix(vec3(0.30, 0.29, 0.27), vec3(0.45, 0.52, 0.66),
-                    0.5 + 0.5 * n.y) * 0.55;
+  vec3 sunCol, ambCol;
+  if (game) {
+    sunCol = vec3(1.0, 0.97, 0.92) * 1.6;
+    ambCol = mix(vec3(1.02, 1.0, 0.97), vec3(1.12, 1.15, 1.22), 0.5 + 0.5 * n.y);
+  } else {
+    sunCol = vec3(1.0, 0.95, 0.88) * 3.0;
+    ambCol = mix(vec3(0.30, 0.29, 0.27), vec3(0.45, 0.52, 0.66),
+                 0.5 + 0.5 * n.y) * 0.55;
+  }
   if (uGround) {
     vec2 g = vPos.xz / max(uGroundSize * 0.02, 0.5);
     vec2 f = abs(fract(g) - 0.5);
@@ -451,6 +465,7 @@ void main() {
     f = uFresnelC + (1.0 - uFresnelC) * pow(1.0 - ndv, max(uFresnelExp, 0.01));
     f = clamp(f, 0.0, uFresnelMax) * maps.b;
     vec3 env = sky(reflect(-v, n)) * mix(0.55, 1.0, sh);
+    if (game) env = tonemap(env) * 0.75;   // a track cubemap, in display values
     col = uAdditive ? col + env * f : mix(col, env, f);
   }
   col += albedo * uEmissive;
@@ -458,7 +473,7 @@ void main() {
     float fade = clamp(1.0 - length(vPos.xz) / uGroundSize, 0.0, 1.0);
     col = mix(sky(normalize(vPos - uEye)), col, fade);
   }
-  vec3 outc = tonemap(col);
+  vec3 outc = game ? acDisplay(col) : tonemap(col);
   if (uHighlight) outc = mix(outc, vec3(1.0, 0.55, 0.12), 0.45);
   float a = uBlend ? clamp(max(base.a, f), 0.0, 1.0) : 1.0;
   if (uHighlight && uBlend) a = max(a, 0.6);
@@ -590,6 +605,7 @@ class ModelView(QOpenGLWidget):
     self.show_ghosts = True
     self.show_driver = True
     self.cull_back = True       # hide back faces, as the game does
+    self.game_shading = True    # light like AC (gamma values, strong ambient)
     self.yaw = math.radians(35)
     self.pitch = math.radians(14)
     self.distance = 5.0
@@ -919,6 +935,7 @@ class ModelView(QOpenGLWidget):
     GL.glUniform1i(loc('uShadow'), 3)
     GL.glUniform1i(loc('uDetail'), 4)
     GL.glUniform1i(loc('uLit'), int(self.lit))
+    GL.glUniform1i(loc('uGameShading'), int(self.game_shading))
     use_shadow = self.shadows and self.lit and self._shadow_tex is not None
     GL.glUniform1i(loc('uShadows'), int(use_shadow))
     GL.glActiveTexture(GL.GL_TEXTURE3)

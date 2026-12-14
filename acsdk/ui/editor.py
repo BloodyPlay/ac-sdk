@@ -278,6 +278,12 @@ class Editor(QtWidgets.QMainWindow):
     self.a_orient = self._act('Fix inside-out surfaces', self.fix_inside_out,
                               None, 'Turn surfaces that face into the car the '
                               'right way out and remove mirrored transforms')
+    self.a_game_light = self._act('Game-like shading', self._toggle_game_light,
+                                  None, 'Light like Assetto Corsa: texture '
+                                  'values as they are, strong ambient light. '
+                                  'Off = the previous physically based look')
+    self.a_game_light.setCheckable(True)
+    self.a_game_light.setChecked(True)
     self.a_cull = self._act('Hide back faces (as in game)', self._toggle_cull,
                             None, 'The game draws only the front of each '
                             'triangle; off = draw both sides')
@@ -318,7 +324,8 @@ class Editor(QtWidgets.QMainWindow):
       m.addSeparator() if a is None else m.addAction(a)
     self.m_view = mb.addMenu('&View')
     for a in (self.a_fit, self.a_tex, self.a_lit, self.a_shadows,
-              self.a_ground, self.a_sky, self.a_wire, self.a_cull, self.a_shot):
+              self.a_ground, self.a_sky, self.a_wire, self.a_game_light,
+              self.a_cull, self.a_shot):
       self.m_view.addAction(a)
     self.m_view.addSeparator()
     m_car = mb.addMenu('&Car')
@@ -1821,6 +1828,10 @@ class Editor(QtWidgets.QMainWindow):
       '0 = keep all.', self._backups_kept(), 0, 100)
     if ok:
       self.settings.setValue('kn5_backups_kept', value)
+
+  def _toggle_game_light(self, on):
+    self.view.game_shading = on
+    self.view.update()
 
   def _toggle_cull(self, on):
     self.view.cull_back = on
