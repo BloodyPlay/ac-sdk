@@ -59,6 +59,17 @@ def validate(model: kn5.KN5, profile: str = 'generic') -> list[Issue]:
       issues.append(Issue('warning', f'Unknown shader {mat.shader}', mat.name))
     if not mat.texture('txDiffuse'):
       issues.append(Issue('warning', 'Missing txDiffuse', mat.name))
+    if mat.blend == kn5.BLEND_ALPHA and model is not None:
+      from .convert import diffuse_colour
+      rgba = diffuse_colour(model, mat)
+      if rgba is not None and rgba[3] < 250 and max(rgba[:3]) >= 128:
+        issues.append(Issue('warning', 'See-through material with a light colour '
+                            '#{:02x}{:02x}{:02x} at {:.0f} % opacity: it is lit like '
+                            'a white film and looks milky in the game. AC glass is '
+                            'dark (black or dark grey at 30-60 % opacity); the '
+                            'shine comes from the reflection. Change it in '
+                            'Diffuse colour (alpha channel = opacity).'.format(
+                              *rgba[:3], rgba[3] / 2.55), mat.name))
     from .convert import missing_neutral_samplers, missing_samplers
     lacking = missing_samplers(mat)
     filled = missing_neutral_samplers(mat)

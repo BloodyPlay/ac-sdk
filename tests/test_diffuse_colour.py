@@ -129,3 +129,14 @@ def test_colour_dialog_lifts_picks_from_near_black():
   bright.setCurrentColor(QtGui.QColor.fromHsv(200, 255, QtGui.QColor('#c01010').value()))
   assert bright.currentColor().value() == QtGui.QColor('#c01010').value()
   dialog.deleteLater(); bright.deleteLater(); app.processEvents()
+
+
+def test_light_see_through_material_is_flagged():
+  from acsdk import validate
+  glass = kn5.Material('Glass', shader='ksPerPixelSimpleRefl', blend=kn5.BLEND_ALPHA)
+  dark = kn5.Material('Dark', shader='ksPerPixelSimpleRefl', blend=kn5.BLEND_ALPHA)
+  model = kn5.KN5(materials=[glass, dark], root=kn5.Node(kn5.NODE, 'root'))
+  convert.set_diffuse_colour(model, glass, (206, 207, 206, 76))
+  convert.set_diffuse_colour(model, dark, (12, 14, 16, 110))
+  hits = [i.target for i in validate.validate(model) if 'light colour' in i.message]
+  assert hits == ['Glass']
