@@ -337,6 +337,7 @@ class Editor(QtWidgets.QMainWindow):
 
   def _build_ui(self):
     self.view = viewer.ModelView()
+    self.view.mesh_clicked.connect(self._viewport_clicked)
     self.empty = QtWidgets.QLabel(
       '<div style="font-size:15px"><b>ac-sdk</b></div>'
       '<p>Import an FBX (Ctrl+I) or open a KN5 (Ctrl+O),<br>'
@@ -409,6 +410,28 @@ class Editor(QtWidgets.QMainWindow):
     self.mat_panel = MaterialPanel()
     self.tex_panel = TexturePanel()
     self.node_panel.changed.connect(self._node_changed)
+    self.pick_bar = QtWidgets.QFrame(self.view)
+    self.pick_bar.setAutoFillBackground(True)
+    self.pick_bar.setFrameShape(QtWidgets.QFrame.StyledPanel)
+    self.pick_bar.setFixedWidth(292)
+    self.pick_bar.move(12, 12)
+    bar = QtWidgets.QVBoxLayout(self.pick_bar)
+    bar.setContentsMargins(10, 7, 10, 9)
+    self.pick_name = QtWidgets.QLabel()
+    self.pick_name.setTextFormat(Qt.PlainText)
+    bar.addWidget(self.pick_name)
+    row = QtWidgets.QHBoxLayout()
+    row.addWidget(QtWidgets.QLabel('Material'))
+    self.pick_material = QtWidgets.QComboBox()
+    self.pick_material.setModel(self.node_panel.material.model())
+    self.pick_material.setMinimumWidth(0)
+    self.pick_material.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
+                                     QtWidgets.QSizePolicy.Fixed)
+    self.pick_material.activated.connect(self.node_panel.material.setCurrentIndex)
+    self.node_panel.material.currentIndexChanged.connect(self.pick_material.setCurrentIndex)
+    row.addWidget(self.pick_material, 1)
+    bar.addLayout(row)
+    self.pick_bar.hide()
     self.node_panel.edit_material.connect(self._open_material)
     self.mat_panel.changed.connect(self._material_changed)
     self.props = QtWidgets.QStackedWidget()
@@ -1003,6 +1026,7 @@ class Editor(QtWidgets.QMainWindow):
 
   # Scene tree --------------------------------------------------------------
   def _fill_tree(self):
+    self.pick_bar.hide()
     self.tree.clear()
     self._node_items = {}
 
@@ -1049,7 +1073,33 @@ class Editor(QtWidgets.QMainWindow):
   def _selected_nodes(self):
     return [it.data(0, ROLE_OBJ) for it in self.tree.selectedItems()]
 
+  def _viewport_clicked(self, node):
+    if node is None:
+      self.tree.clearSelection()
+      self.view.set_selected(set())
+      self.pick_bar.hide()
+      self.props.setCurrentWidget(self.props_empty)
+      return
+    self.tree_filter.clear()
+    self.d_scene.show()
+    self.d_props.show()
+    self.d_props.raise_()
+    with QtCore.QSignalBlocker(self.tree):
+      self.tree.clearSelection()
+      self._select_node(node)
+      self.tree.currentItem().setSelected(True)
+    self._tree_selected()
+
+  def _show_mesh_material(self, node):
+    self.pick_name.setText(self.pick_name.fontMetrics().elidedText(
+      node.name, Qt.ElideMiddle, 268))
+    self.pick_name.setToolTip(node.name)
+    self.pick_material.setCurrentIndex(node.material)
+    self.pick_bar.adjustSize()
+    self.pick_bar.show()
+
   def _tree_selected(self):
+    self.pick_bar.hide()
     nodes = self._selected_nodes()
     meshes = set()
     for n in nodes:
@@ -1060,12 +1110,16 @@ class Editor(QtWidgets.QMainWindow):
     if len(nodes) == 1:
       self.node_panel.show_node(nodes[0], self.model)
       self.props.setCurrentWidget(self.node_panel)
+      if nodes[0].is_mesh:
+        self._show_mesh_material(nodes[0])
     elif nodes:
       self.props_empty.setText(f'{len(nodes)} nodes selected')
       self.props.setCurrentWidget(self.props_empty)
 
   def _node_changed(self, kind):
     node = self.node_panel.node
+    if node.is_mesh and kind == 'name':
+      self._show_mesh_material(node)
     it = self._node_items.get(id(node))
     if it is not None:
       it.setText(0, node.name)
@@ -1099,6 +1153,7 @@ class Editor(QtWidgets.QMainWindow):
     if not it:
       return
     i = it.data(ROLE_OBJ)
+    self.pick_bar.hide()
     self.mat_panel.show_material(self.model.materials[i], self.model)
     self.props.setCurrentWidget(self.mat_panel)
     self.view.set_selected({

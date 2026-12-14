@@ -270,6 +270,19 @@ void main() {
 }
 '''
 
+PICK_FS = '''
+#version 330 core
+in vec2 vUv;
+uniform sampler2D uDiffuse;
+uniform float uCutoff;
+uniform int uId;
+out vec4 fragColor;
+void main() {
+  if (uCutoff > 0.0 && texture(uDiffuse, vUv).a < uCutoff) discard;
+  fragColor = vec4(uId & 255, (uId >> 8) & 255, (uId >> 16) & 255, 255) / 255.0;
+}
+'''
+
 MAIN_FS = '''
 #version 330 core
 in vec3 vPos;
@@ -333,7 +346,9 @@ void main() {
     }
   }
   if (!uLit) {
-    fragColor = vec4(tonemap(albedo * 1.3), 1.0);
+    vec3 flatColor = tonemap(albedo * 1.3);
+    if (uHighlight) flatColor = mix(flatColor, vec3(1.0, 0.55, 0.12), 0.45);
+    fragColor = vec4(flatColor, 1.0);
     return;
   }
   vec4 maps = uHasMaps ? texture(uMaps, vUv) : vec4(1.0);
@@ -468,6 +483,8 @@ class ModelView(QOpenGLWidget):
   """Orbit camera: left drag rotates, right/middle drag pans, wheel zooms,
   double-click centres on the point under the cursor, F frames the model."""
 
+  mesh_clicked = QtCore.Signal(object)
+
   SUN = np.array([0.62, 0.58, 0.52]) / np.linalg.norm([0.62, 0.58, 0.52])
 
   def __init__(self, parent=None):
@@ -499,6 +516,7 @@ class ModelView(QOpenGLWidget):
     self.target = np.zeros(3)
     self.radius = 1.0
     self._last = None
+    self._click = None
     self.gl_error = None
 
   # Public API
@@ -552,6 +570,7 @@ class ModelView(QOpenGLWidget):
     from OpenGL import GL
     try:
       self._programs = {
+        'pick': self._link(GL, MAIN_VS, PICK_FS),
         'main': self._link(GL, MAIN_VS, MAIN_FS),
         'sky': self._link(GL, SKY_VS, SKY_FS),
         'depth': self._link(GL, DEPTH_VS, DEPTH_FS),
@@ -672,7 +691,7 @@ class ModelView(QOpenGLWidget):
       out = []
       for mi, off, cnt in g.src.ranges:
         if cnt == 0 or (mi < 0 and not self.show_ghosts) or \
-            (mi >= 0 and not self.visible[mi]):
+            (mi >= 0 and (mi >= len(self.visible) or not self.visible[mi])):
           continue
         sel = mi in self.selected
         if out and out[-1][0] + out[-1][1] == off and out[-1][2] == sel:
@@ -914,17 +933,89 @@ class ModelView(QOpenGLWidget):
       GL.glDrawElements(GL.GL_TRIANGLES, cnt, GL.GL_UNSIGNED_INT,
                         ctypes.c_void_p(off * 4))
 
+  def _pick(self, point):
+    """Shift the viewport so the clicked pixel lands in a 1x1 depth buffer."""
+    if not self._gl_batches or self._pending_scene is not None:
+      return None
+    from OpenGL import GL
+    from PySide6.QtOpenGL import QOpenGLFramebufferObject
+    ratio = self.devicePixelRatioF()
+    w, h = int(self.width() * ratio), int(self.height() * ratio)
+    x, y = int(point.x() * ratio), h - 1 - int(point.y() * ratio)
+    if not (0 <= x < w and 0 <= y < h):
+      return None
+    self.makeCurrent()
+    dither = GL.glIsEnabled(GL.GL_DITHER)
+    fbo = None
+    try:
+      fbo = QOpenGLFramebufferObject(1, 1, QOpenGLFramebufferObject.Depth)
+      if not fbo.bind():
+        return None
+      GL.glViewport(-x, -y, w, h)
+      GL.glDisable(GL.GL_DITHER)
+      GL.glDisable(GL.GL_BLEND)
+      GL.glEnable(GL.GL_DEPTH_TEST)
+      GL.glDepthMask(GL.GL_TRUE)
+      GL.glClearColor(0, 0, 0, 0)
+      GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
+      program, loc = self._programs['pick']
+      GL.glUseProgram(program)
+      vp, _ = self._camera()
+      GL.glUniformMatrix4fv(loc('uViewProj'), 1, GL.GL_TRUE, vp.astype(np.float32))
+      GL.glUniform1i(loc('uDiffuse'), 0)
+      for g in self._gl_batches:
+        if g.src.ghost:
+          continue
+        mat = g.src.material
+        cutoff = 0.0
+        if mat and self.use_textures and self._bind(GL, 0, mat.texture('txDiffuse')):
+          if mat.alpha_tested or mat.blend == kn5.BLEND_ALPHA_TO_COVERAGE:
+            cutoff = 0.5
+          elif mat.blend == kn5.BLEND_ALPHA and not mat.prop('fresnelMaxLevel'):
+            cutoff = 0.001
+        GL.glUniform1f(loc('uCutoff'), cutoff)
+        GL.glBindVertexArray(g.vao)
+        # Draw individual meshes even when the colour pass merges their ranges.
+        for mi, off, count in g.src.ranges:
+          if mi >= 0 and count and self.visible[mi]:
+            GL.glUniform1i(loc('uId'), mi + 1)
+            GL.glDrawElements(GL.GL_TRIANGLES, count, GL.GL_UNSIGNED_INT,
+                              ctypes.c_void_p(off * 4))
+      pixel = GL.glReadPixels(0, 0, 1, 1, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE)
+      index = int.from_bytes(bytes(pixel)[:3], 'little') - 1
+      if 0 <= index < len(self.scene.mesh_nodes):
+        return self.scene.mesh_nodes[index]
+    finally:
+      GL.glBindVertexArray(0)
+      GL.glUseProgram(0)
+      if dither:
+        GL.glEnable(GL.GL_DITHER)
+      GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.defaultFramebufferObject())
+      GL.glViewport(0, 0, w, h)
+      del fbo
+      self.doneCurrent()
+
   # Input
   def mousePressEvent(self, e):
     self._last = e.position()
     self._button = e.button()
+    self._click = self._last if e.button() == Qt.LeftButton and not (
+      e.modifiers() & Qt.ShiftModifier) else None
 
   def mouseReleaseEvent(self, e):
+    start, self._click = self._click, None
     self._last = None
+    if start is not None and e.button() == Qt.LeftButton and (
+        e.position() - start).manhattanLength() < QtWidgets.QApplication.startDragDistance():
+      self.mesh_clicked.emit(self._pick(e.position()))
 
   def mouseMoveEvent(self, e):
     if self._last is None:
       return
+    if self._click is not None:
+      if (e.position() - self._click).manhattanLength() < QtWidgets.QApplication.startDragDistance():
+        return
+      self._click = None
     d = e.position() - self._last
     self._last = e.position()
     if self._button == Qt.LeftButton and not (e.modifiers() & Qt.ShiftModifier):
