@@ -26,6 +26,14 @@ def test_wheel_repair_before_write(tmp_path, monkeypatch, export):
   convert.set_diffuse_colour(model, model.materials[0], (213, 255, 3, 255))
   kn5.write(model, source)
   (tmp_path / 'data').mkdir()
+  from acsdk.ui.export_report import ExportReport
+  dialogs = []
+
+  def read_report(dialog):
+    dialogs.append(' '.join(box.toPlainText() for box in
+                            dialog.findChildren(QtWidgets.QPlainTextEdit)))
+
+  monkeypatch.setattr(ExportReport, 'exec', read_report)
   warnings = []
   monkeypatch.setattr(QtWidgets.QFileDialog, 'getSaveFileName',
                       lambda *args: (str(target), ''))
@@ -37,6 +45,14 @@ def test_wheel_repair_before_write(tmp_path, monkeypatch, export):
     editor._set_model(model, str(source), 'kn5', set())
     write()
     assert not warnings
+    assert (tmp_path / 'collider.kn5').exists()
+    if export:
+      assert 'Rebuilt missing collider.kn5' in dialogs[0]
+      assert 'steer.ksanim' in dialogs[0]
+      assert 'WHEEL_LF' in dialogs[0]
+      assert 'sfx/' in dialogs[0]
+    else:
+      assert not dialogs
     assert (tmp_path / 'data/power.lut').exists()
     assert (tmp_path / 'data/tyres.ini').exists()
     saved = kn5.read(target)

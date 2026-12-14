@@ -763,6 +763,7 @@ class Editor(QtWidgets.QMainWindow):
       self._set_model(ready, self.source, self.source_kind,
                       self.imported_textures, keep_camera=True)
       self._set_dirty(True)
+    return notes
 
   def _repair_data(self, path, *, car=False):
     from .. import datarepair
@@ -774,6 +775,7 @@ class Editor(QtWidgets.QMainWindow):
     if report:
       self.d_issues.show()
       self.d_issues.raise_()
+    return report
 
   def save(self):
     if not self.model:
@@ -1068,8 +1070,9 @@ class Editor(QtWidgets.QMainWindow):
     if not path:
       return
     try:
-      self._prepare_car_output()
-      self._repair_data(path)
+      fixes = self._prepare_car_output()
+      report = [('info', text) for text in fixes]
+      report.extend(self._repair_data(path))
       kn5.write(self.model, path)
     except carbase.BaseError as exc:
       QtWidgets.QMessageBox.warning(self, 'Export KN5', str(exc))
@@ -1083,6 +1086,23 @@ class Editor(QtWidgets.QMainWindow):
       self._set_dirty(True)  # export path is part of the settings
     size = os.path.getsize(path) / (1024 * 1024)
     self.statusBar().showMessage(f'Exported {path} ({size:.1f} MB)', 8000)
+    self._show_export_report(path, report)
+
+  def _show_export_report(self, path, report):
+    from pathlib import Path
+    from .export_report import ExportReport
+    folder = Path(path).parent
+    names = {node.name for node, _, _ in self.model.root.walk()}
+    if all('WHEEL_' + c in names for c in carcheck.CORNERS):
+      report.extend(carbase.check_folder(folder))
+      report.extend(carbase.missing_references(self.model, folder))
+      if not (folder / 'collider.kn5').is_file():
+        report.append(('warning', 'Missing collider.kn5. Use Save car mod as to create a car folder.'))
+      if not (folder / 'sfx' / (folder.name + '.bank')).is_file():
+        report.append(('warning', f'Missing sfx/{folder.name}.bank. Check the car sound.'))
+      if not (folder / 'sfx/GUIDs.txt').is_file():
+        report.append(('warning', 'Missing sfx/GUIDs.txt. Check sound event mappings.'))
+    ExportReport(self, path, report, run_validation(self.model)).exec()
 
   # Scene tree --------------------------------------------------------------
   def _fill_tree(self):

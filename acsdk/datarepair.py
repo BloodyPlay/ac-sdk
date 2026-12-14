@@ -5,8 +5,11 @@ from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import tempfile
+import struct
 
-from . import carbase, carcheck, cleanbase
+import numpy as np
+
+from . import carbase, carcheck, cleanbase, kn5
 from .acdata import IniDoc, LutDoc
 
 
@@ -107,20 +110,115 @@ def _references(name, doc, base, clean, files, changes, log):
       log.append(('warning', f'{name} [{section}] missing {ref}, no clean equivalent'))
 
 
-def _apply(data, changes):
+def _collider_kind(path, expected):
+  """Recognize the two SDK box layouts without replacing custom collision hulls."""
+  if not path.exists():
+    return 'missing'
+  raw = path.read_bytes()
+  if raw == expected:
+    return 'current'
+  if raw.startswith(kn5.MAGIC) and len(raw) >= 10 and int.from_bytes(raw[6:10], 'little') > 6:
+    return 'unsupported'
+  try:
+    collider = kn5.read(raw)
+    meshes = collider.meshes()
+    if not meshes:
+      return 'invalid'
+    for mesh, _, _ in meshes:
+      vertices = mesh.vertices['pos']
+      if (len(vertices) < 3 or not np.isfinite(vertices).all() or
+          len(mesh.indices) < 3 or len(mesh.indices) % 3 or mesh.indices.max() >= len(vertices)):
+        return 'invalid'
+  except (kn5.KN5Error, ValueError, IndexError, struct.error, OverflowError):
+    return 'invalid'
+  if len(meshes) != 1 or len(collider.materials) != 1:
+    return 'custom'
+  lo, hi = vertices.min(0), vertices.max(0)
+  if (collider.root.name == mesh.name == 'collider' and
+      collider.materials[0].shader == 'ksPerPixel' and
+      len(vertices) == 8 and len(mesh.indices) == 36 and
+      len(np.unique(vertices, axis=0)) == 8 and np.all((vertices == lo) | (vertices == hi))):
+    return 'legacy'
+  if len(vertices) == 24 and raw == carbase.collider_kn5(lo, hi):
+    target = kn5.read(expected).meshes()[0][0].vertices['pos']
+    if np.allclose(vertices, target, atol=0.0002, rtol=0):
+      return 'current'
+    return 'outdated'
+  return 'custom'
+
+
+def _fit_colliders(folder, files, changes, log, lo, hi, offset):
+  path = folder / 'collider.kn5'
+  expected = carbase.collider_kn5(lo, hi)
+  kind = _collider_kind(path, expected)
+  if kind in ('custom', 'unsupported'):
+    log.append(('warning', f'Kept {kind} collider.kn5. Check its fit manually.'))
+    return None
+
+  # Use the actual car offset, which can differ from the clean suspension.
+  car = files.get('car.ini')
+  if 'car.ini' in changes:
+    doc = carbase._doc(changes, 'car.ini')
+  elif car:
+    doc = IniDoc.load(car)
+  else:
+    doc = IniDoc()
+  value = doc.get('BASIC', 'GRAPHICS_OFFSET')
+  if _valid('GRAPHICS_OFFSET', value):
+    offset = [float(x) for x in value.split(',')]
+  plate = carbase.colliders_ini(lo, hi, offset)
+  ini = files.get('colliders.ini')
+  name = ini.name if ini else 'colliders.ini'
+  current = changes.get(name)
+  if current is None and ini:
+    current = ini.read_bytes()
+  existing = carbase._doc({name: current or b''}, name)
+  if set(existing.sections) - {'COLLIDER_0'}:
+    log.append(('warning', 'Kept custom colliders.ini sections. Check their positions manually.'))
+  elif current != plate:
+    # Preserve comments and additional keys in the existing plate.
+    target = IniDoc(plate.decode())
+    before = existing.text()
+    for entry in target.entries:
+      old = existing.get(entry.section, entry.key, '')
+      if entry.key in ('CENTRE', 'SIZE') and _valid('CENTRE', old):
+        if np.allclose(list(map(float, old.split(','))),
+                       list(map(float, entry.value.split(','))), atol=0.0002, rtol=0):
+          continue
+      if old != entry.value:
+        existing.set(entry.section, entry.key, entry.value)
+    if existing.text() != before:
+      updated = existing.text().encode('utf-8')
+      changes[name] = updated
+      log.append(('info', 'Fitted colliders.ini to the body and GRAPHICS_OFFSET (10 cm plate).'))
+  if kind != 'current':
+    size = ' x '.join(f'{v:.3f}' for v in hi - lo)
+    log.append(('info', f'Rebuilt {kind} collider.kn5 ({size} m, 24 vertices, GL).'))
+    return expected
+  return None
+
+
+def _apply(data, changes, collider=None):
   """Back up the complete data directory once, then replace changed files only."""
   data.mkdir(exist_ok=True)
   backup = Path(tempfile.mkdtemp(prefix='data_backup_sdk_', dir=data.parent))
   shutil.copytree(data, backup, dirs_exist_ok=True, symlinks=True)
+  target = data.parent / 'collider.kn5'
+  if collider and target.exists():
+    shutil.copy2(target, backup.with_suffix('.collider.kn5.bak'))
   with tempfile.TemporaryDirectory(dir=data.parent) as tmp:
     stage = Path(tmp)
     for name, payload in changes.items():
       (stage / name).write_bytes(payload)
+    if collider:
+      (stage / 'collider.kn5').write_bytes(collider)
     written = []
     try:
       for name in changes:
         os.replace(stage / name, data / name)
         written.append(name)
+      if collider:
+        os.replace(stage / 'collider.kn5', target)
     except OSError:
       for name in reversed(written):
         if (backup / name).exists():
@@ -142,6 +240,8 @@ def repair(model, output, *, car=False):
   names = {node.name for node, _, _ in model.root.walk()}
   if not all('WHEEL_' + c in names for c in carcheck.CORNERS):
     return []
+  if output.name.lower() == 'collider.kn5':
+    raise carbase.BaseError('Choose a different file name. collider.kn5 is reserved for collision geometry.')
   if (folder / 'data.acd').is_file():
     return [('warning', 'Packed data.acd takes priority. Unpack it before repairing data.')]
   if data.is_symlink() or (hasattr(data, 'is_junction') and data.is_junction()):
@@ -188,7 +288,15 @@ def repair(model, output, *, car=False):
       _references(name, IniDoc.load(path), IniDoc(), clean, files, changes, log)
   if other_lod:
     log.append(('warning', f'LOD_0 still loads {main}, not {output.name}'))
-  if changes:
-    backup = _apply(data, changes)
-    log.insert(0, ('info', f'Repaired {len(changes)} files. Backup: {backup}'))
+  collider = None
+  if not other_lod:
+    collider = _fit_colliders(folder, files, changes, log, lo, hi, offset)
+  else:
+    log.append(('warning', 'Shared collider skipped. Export to the active LOD_0 file to refit it.'))
+  if changes or collider:
+    backup = _apply(data, changes, collider)
+    log.insert(0, ('info', f'Data backup: {backup}'))
+    old = backup.with_suffix('.collider.kn5.bak')
+    if old.exists():
+      log.append(('info', f'Collider backup: {old}'))
   return log

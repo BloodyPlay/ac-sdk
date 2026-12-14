@@ -87,3 +87,61 @@ def test_rollback(tmp_path, monkeypatch):
     datarepair.repair(_car_model(), tmp_path / 'car.kn5')
   assert list(data.iterdir()) == [data / 'car.ini']
   assert (data / 'car.ini').read_bytes() == b'original'
+
+
+def test_legacy_collider_replaced_and_backed_up(tmp_path):
+  model = _car_model()
+  path = tmp_path / 'car.kn5'
+  carbase.build_base(model, tmp_path, model_file=path.name)
+  collider = tmp_path / 'collider.kn5'
+  expected = collider.read_bytes()
+  # Old SDK boxes had a single eight-vertex mesh under the root.
+  mesh = model.meshes()[-1][0]
+  mesh.name = 'collider'
+  mesh.indices = mesh.indices.repeat(3)
+  old = kn5.KN5(root=kn5.Node(kn5.NODE, 'collider', children=[mesh]),
+                materials=[kn5.Material('collider')])
+  collider.write_bytes(kn5.write(old))
+  ini = tmp_path / 'data/colliders.ini'
+  ini.write_text('[COLLIDER_0]\nCENTRE=0,0,0\nSIZE=2,1.3,4\nGROUND_ENABLE=1\n')
+  car = tmp_path / 'data/car.ini'
+  settings = IniDoc.load(car)
+  settings.set('BASIC', 'GRAPHICS_OFFSET', '1,0,0')
+  settings.save(backup=False)
+  report = datarepair.repair(model, path)
+  assert any('legacy' in msg for _, msg in report)
+  assert collider.read_bytes() == expected
+  assert next(tmp_path.glob('*.collider.kn5.bak')).read_bytes() == kn5.write(old)
+  plate = IniDoc.load(ini)
+  assert plate.get('COLLIDER_0', 'SIZE').split(',')[1] == '0.1'
+  assert plate.get('COLLIDER_0', 'CENTRE').split(',')[0] == '1'
+  assert datarepair.repair(model, path) == []
+
+
+@pytest.mark.parametrize('bad', [b'broken', b'', carbase.collider_kn5((-1, 0, -1), (1, 1, 1))])
+def test_bad_or_outdated_box(tmp_path, bad):
+  model = _car_model()
+  path = tmp_path / 'car.kn5'
+  carbase.build_base(model, tmp_path, model_file=path.name)
+  collider = tmp_path / 'collider.kn5'
+  expected = collider.read_bytes()
+  collider.write_bytes(bad)
+  datarepair.repair(model, path)
+  assert collider.read_bytes() == expected
+  assert datarepair.repair(model, path) == []
+
+
+def test_keep_custom_and_secondary_lod(tmp_path):
+  model = _car_model()
+  path = tmp_path / 'car.kn5'
+  carbase.build_base(model, tmp_path, model_file=path.name)
+  kn5.write(model, path)
+  collider = tmp_path / 'collider.kn5'
+  custom = kn5.write(model)
+  collider.write_bytes(custom)
+  assert any('custom' in msg for _, msg in datarepair.repair(model, path))
+  assert collider.read_bytes() == custom
+  collider.write_bytes(b'old')
+  messages = datarepair.repair(model, tmp_path / 'lod_b.kn5')
+  assert any('LOD_0' in msg for _, msg in messages)
+  assert collider.read_bytes() == b'old'
