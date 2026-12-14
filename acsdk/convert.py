@@ -128,6 +128,63 @@ def _color_texture(model, mat_name, color, alpha):
   return name
 
 
+def diffuse_colour(model, material):
+  """Return RGBA for an empty slot or a solid SDK diffuse, never a bitmap."""
+  import io
+  from PIL import Image
+  name = material.texture('txDiffuse')
+  if not name:
+    return (255, 255, 255, 255)
+  tex = model.texture(name)
+  if tex is None:
+    return None
+  if len(tex.data) == 128 + 64 * 64 // 2 and tex.data == checker_dds():
+    return (255, 255, 255, 255)
+  # Older FBX imports used one DXT1/5 block. The colour picker writes
+  # lossless RGBA under its own suffix. Never infer this from a name alone.
+  legacy = name.lower().endswith('_color.dds') and len(tex.data) in (136, 144)
+  edited = name.lower().endswith('_sdk_color.dds') and len(tex.data) == 192
+  if not (legacy or edited):
+    return None
+  try:
+    with Image.open(io.BytesIO(tex.data)) as image:
+      if image.format != 'DDS' or image.size != (4, 4):
+        return None
+      colours = image.convert('RGBA').getcolors(1)
+      return colours[0][1] if colours else None
+  except (OSError, ValueError, NotImplementedError):
+    return None
+
+
+def set_diffuse_colour(model, material, rgba):
+  """Keep the original FBX texture intact and store the edit as an extra DDS."""
+  import io
+  from PIL import Image
+  if diffuse_colour(model, material) is None:
+    raise ValueError('This material has a custom diffuse texture.')
+  name = material.texture('txDiffuse') or ''
+  shared = any(s.texture.lower() == name.lower()
+               for m in model.materials for s in m.samplers
+               if m is not material or s.name != 'txDiffuse')
+  if shared or not name.lower().endswith('_sdk_color.dds'):
+    stem = _safe_name(material.name)
+    name = f'{stem}_sdk_color.dds'
+    i = 1
+    while model.texture(name) is not None:
+      i += 1
+      name = f'{stem}_{i}_sdk_color.dds'
+  buf = io.BytesIO()
+  Image.new('RGBA', (4, 4), rgba).save(buf, 'DDS')
+  tex = model.texture(name)
+  if tex is None:
+    tex = kn5.Texture(name, buf.getvalue())
+    model.textures.append(tex)
+  else:
+    tex.data = buf.getvalue()
+  material.set_texture('txDiffuse', name)
+  return tex
+
+
 PLACEHOLDER_MATERIAL = 'ACSDK_PLACEHOLDER'
 
 

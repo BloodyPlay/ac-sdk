@@ -311,7 +311,7 @@ uniform bool uUseDetail;
 uniform float uDetailScale, uSunSpec, uSunExp, uCutoff;
 uniform bool uHasDiffuse, uHasNormal, uHasMaps;
 uniform bool uAlphaTest, uBlend, uHighlight, uShadows, uGround, uLit;
-uniform vec3 uBaseColor;
+uniform vec4 uBaseColor;
 uniform float uKsAmbient, uKsDiffuse, uKsSpecular, uKsSpecularExp;
 uniform vec3 uEmissive;
 uniform bool uReflective, uAdditive;
@@ -345,7 +345,7 @@ void main() {
                      0.22 + 0.45 * rim);
     return;
   }
-  vec4 base = uHasDiffuse ? texture(uDiffuse, vUv) : vec4(uBaseColor, 1.0);
+  vec4 base = uHasDiffuse ? texture(uDiffuse, vUv) : uBaseColor;
   if (uAlphaTest && base.a < uCutoff) discard;
   if (uUseDetail) base.rgb *= texture(uDetail, vUv * uDetailScale).rgb * 2.0;
   vec3 albedo = pow(base.rgb, vec3(2.2));
@@ -515,6 +515,7 @@ class ModelView(QOpenGLWidget):
     self._gl_textures = {}
     self._uploaded = {}
     self._preview_source = self._preview = None
+    self._colour_source = self._colour = None
     self._ground = None
     self._shadow_fbo = None
     self._shadow_tex = None
@@ -569,6 +570,10 @@ class ModelView(QOpenGLWidget):
     self.visible = list(values)
     self._shadow_dirty = True
     self._rebuild_ranges()
+    self.update()
+
+  def preview_colour(self, source, rgba):
+    self._colour_source, self._colour = source, rgba
     self.update()
 
   def preview_material(self, source, preview):
@@ -922,6 +927,9 @@ class ModelView(QOpenGLWidget):
       # No diffuse texture: the game renders these white; show the checker
       # so the problem is visible.
       diffuse = MISSING
+    colour = self._colour if m is self._colour_source else None
+    if colour is not None:
+      diffuse = None
     normal = tex_name('txNormal') if self.use_textures else None
     maps = tex_name('txMaps') if self.use_textures else None
     GL.glUniform1i(loc('uHasDiffuse'), int(self._bind(GL, 0, diffuse)))
@@ -938,7 +946,7 @@ class ModelView(QOpenGLWidget):
     GL.glUniform1f(loc('uSunSpec'), _prop(m, 'sunSpecular', 0))
     GL.glUniform1f(loc('uSunExp'), _prop(m, 'sunSpecularEXP', 400))
     GL.glUniform1f(loc('uCutoff'), _prop(m, 'ksAlphaRef', 0.5))
-    GL.glUniform3f(loc('uBaseColor'), 0.72, 0.72, 0.74)
+    GL.glUniform4f(loc('uBaseColor'), *(colour or (0.72, 0.72, 0.74, 1.0)))
     blend = m is not None and m.blend == kn5.BLEND_ALPHA
     atest = m is not None and (m.alpha_tested or
                                m.blend == kn5.BLEND_ALPHA_TO_COVERAGE)

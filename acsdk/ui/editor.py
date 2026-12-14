@@ -437,6 +437,7 @@ class Editor(QtWidgets.QMainWindow):
     self.node_panel.edit_material.connect(self._open_material)
     self.mat_panel.changed.connect(self._material_changed)
     self.mat_panel.preview.connect(self.view.preview_material)
+    self.mat_panel.colour_preview.connect(self.view.preview_colour)
     self.props = QtWidgets.QStackedWidget()
     self.props_empty = QtWidgets.QLabel('Select something in the scene, '
                                         'materials or textures.')
@@ -1239,7 +1240,12 @@ class Editor(QtWidgets.QMainWindow):
           item = self._node_items.get(id(n))
           if item:
             item.setText(1, m.name)
-    if kind in ('textures', 'shader'):
+    if kind == 'colour':
+      tex = self.model.texture(m.texture('txDiffuse'))
+      item = next((self.tex_list.item(row) for row in range(self.tex_list.count())
+                   if self.tex_list.item(row).data(ROLE_OBJ) is tex), None)
+      self._texture_item(tex, item)
+    if kind in ('textures', 'shader', 'colour'):
       self._refresh_textures()
     if kind in ('render', 'shader'):
       self.view.materials_changed()
@@ -1293,21 +1299,26 @@ class Editor(QtWidgets.QMainWindow):
     self._refresh_timer.start()
 
   # Textures ----------------------------------------------------------------
+  def _texture_item(self, t, it=None):
+    if it is None:
+      it = QtWidgets.QListWidgetItem(self.tex_list)
+    res = viewer.decode_texture(t.data)
+    it.setText(
+      f'{t.name}\n{len(t.data) / 1024:,.0f} KB' +
+      (f' · {res[0]}×{res[1]}' if res else ''))
+    if res:
+      w, h, rgba = res
+      img = QtGui.QImage(rgba, w, h, 4 * w,
+                         QtGui.QImage.Format_RGBA8888).scaled(
+        40, 40, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+      it.setIcon(QtGui.QIcon(QtGui.QPixmap.fromImage(img)))
+    it.setData(ROLE_OBJ, t)
+    return it
+
   def _fill_textures(self, select=None):
     self.tex_list.clear()
     for t in self.model.textures:
-      res = viewer.decode_texture(t.data)
-      it = QtWidgets.QListWidgetItem(
-        f'{t.name}\n{len(t.data) / 1024:,.0f} KB' +
-        (f' · {res[0]}×{res[1]}' if res else ''))
-      if res:
-        w, h, rgba = res
-        img = QtGui.QImage(rgba, w, h, 4 * w,
-                           QtGui.QImage.Format_RGBA8888).scaled(
-          40, 40, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        it.setIcon(QtGui.QIcon(QtGui.QPixmap.fromImage(img)))
-      it.setData(ROLE_OBJ, t)
-      self.tex_list.addItem(it)
+      it = self._texture_item(t)
       if select is t:
         self.tex_list.setCurrentItem(it)
 
@@ -1416,6 +1427,7 @@ class Editor(QtWidgets.QMainWindow):
     self._skin_snapshot = self._snapshot_skin()
     viewer.decode_textures(self.view.scene, self.model, self.skin_box.currentData())
     self.view.set_textures(self.view.scene.decoded)
+    self.mat_panel.set_skin_overrides(self.view.scene.skin_overrides)
 
   def _snapshot_data(self):
     """{file name: (mtime_ns, size)} of the car's data files."""
@@ -1491,6 +1503,7 @@ class Editor(QtWidgets.QMainWindow):
     self._mesh_index = {id(n): i for i, n in enumerate(scene.mesh_nodes)}
     selected = self.view.selected
     self._skin_snapshot = self._snapshot_skin()
+    self.mat_panel.set_skin_overrides(scene.skin_overrides)
     self.view.set_scene(scene, keep_camera=keep_camera)
     self.view.set_selected(selected)
     s = scene.stats

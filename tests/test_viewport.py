@@ -114,7 +114,10 @@ def test_viewport_material(tmp_path):
     def type_value(row, col, text):
       item = table.item(row, col)
       table.setCurrentItem(item)
-      table.editItem(item)
+      center = table.visualItemRect(item).center()
+      QTest.mouseClick(table.viewport(), Qt.LeftButton, pos=center)
+      QTest.mouseDClick(table.viewport(), Qt.LeftButton, pos=center)
+      assert table.state() == QtWidgets.QAbstractItemView.State.EditingState
       app.processEvents()
       line = table.viewport().findChild(QtWidgets.QLineEdit)
       line.selectAll()
@@ -123,6 +126,35 @@ def test_viewport_material(tmp_path):
 
     original = pixel()
     scene = view.scene
+    # Dragging updates the rendered pixels before release and Shift changes
+    # sensitivity mid-drag without changing the starting value.
+    from PySide6.QtGui import QMouseEvent
+    cell = table.visualItemRect(table.item(0, 1)).center()
+
+    def move_slider(dx, modifiers=Qt.NoModifier):
+      point = QtCore.QPointF(cell + QtCore.QPoint(dx, 0))
+      move = QMouseEvent(QtCore.QEvent.MouseMove, point, point, Qt.NoButton,
+                         Qt.LeftButton, modifiers)
+      app.sendEvent(table.viewport(), move)
+
+    QTest.mousePress(table.viewport(), Qt.LeftButton, pos=cell)
+    move_slider(20)
+    first = view._preview.prop('ksAmbient').a
+    assert pixel().red() > original.red()
+    assert mat.prop('ksAmbient').a == 0.1
+    move_slider(40, Qt.ShiftModifier)
+    fine = view._preview.prop('ksAmbient').a
+    assert fine - first == pytest.approx((first - .1) / 10, abs=1e-5)
+    QTest.keyClick(table, Qt.Key_Escape)
+    QTest.mouseRelease(table.viewport(), Qt.LeftButton, pos=cell)
+    assert pixel() == original
+    QTest.mousePress(table.viewport(), Qt.LeftButton, pos=cell)
+    move_slider(20)
+    QTest.mouseRelease(table.viewport(), Qt.LeftButton, pos=cell + QtCore.QPoint(20, 0))
+    assert mat.prop('ksAmbient').a == first
+    assert view._preview is None
+    table.item(0, 1).setText('0.1')
+    assert pixel() == original
     line = type_value(0, 1, '4')
     assert pixel().red() > original.red()
     assert mat.prop('ksAmbient').a == 0.1
@@ -144,16 +176,41 @@ def test_viewport_material(tmp_path):
     QTest.qWait(20)
     assert mat.prop('ksEmissive').c == (0, 0, 0)
 
+    # Exercise the actual modal picker, including live preview and Cancel.
+    from PySide6.QtGui import QColor
+    view.use_textures = True
+    previews = []
+
+    def choose(accept):
+      def update_dialog():
+        dialog = app.activeModalWidget()
+        dialog.setCurrentColor(QColor('#10de12'))
+        previews.append(pixel())
+        dialog.accept() if accept else dialog.reject()
+      QtCore.QTimer.singleShot(0, update_dialog)
+      editor.mat_panel.colour.click()
+
+    choose(False)
+    assert previews[0].green() > previews[0].red()
+    assert not mat.texture('txDiffuse') and view._colour is None
+    choose(True)
+    assert mat.texture('txDiffuse') and editor.tex_list.count() == 1
+    assert pixel().green() > pixel().red()
+    assert view.scene is scene
+
     from PIL import Image
     skin = tmp_path / 'skin'
     skin.mkdir()
     mat.set_texture('txDiffuse', 'paint.png')
+    editor._open_material(0)
+    assert not editor.mat_panel.colour.isEnabled()
     view.use_textures = True
     Image.new('RGB', (4, 4), 'red').save(skin / 'paint.png')
     editor.skin_box.addItem('test', str(skin))
     editor.skin_box.setCurrentIndex(editor.skin_box.count() - 1)
     scene = view.scene
     assert pixel().red() > pixel().blue()
+    assert editor.mat_panel.colour.text() == "Skin texture"
     Image.new('RGB', (8, 8), 'blue').save(skin / 'paint.png')
     QTest.qWait(550)
     assert pixel().blue() > pixel().red()

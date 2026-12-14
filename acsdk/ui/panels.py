@@ -8,7 +8,7 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 
-from .. import kn5, shaders
+from .. import convert, kn5, shaders
 from ..viewer import decode_texture
 
 
@@ -203,10 +203,128 @@ def _property_value(column, text):
   return None
 
 
+# Suggested slider spans, not limits on values entered by keyboard.
+_SLIDER_MAX = {
+  'ksSpecularEXP': 200, 'sunSpecularEXP': 1000, 'sunSpecular': 10,
+  'detailUVMultiplier': 20, 'fresnelEXP': 10, 'ksSpecular': 4,
+  'ksAmbient': 2, 'ksDiffuse': 2, 'ksEmissive': 10,
+  'diffuseMult': 20, 'normalMult': 20, 'detailScale': 20,
+}
+_SWITCHES = {'isAdditive', 'useDetail', 'nmObjectSpace'}
+
+
+class PropertyTable(QtWidgets.QTableWidget):
+  """Relative sliders. A short click selects, double-click edits exact text."""
+  preview = QtCore.Signal(int, int, str)
+  finished = QtCore.Signal()
+
+  def __init__(self):
+    super().__init__(0, 3)
+    self._drag = None
+    self.setMouseTracking(True)
+    self.setEditTriggers(QtWidgets.QAbstractItemView.DoubleClicked |
+                         QtWidgets.QAbstractItemView.EditKeyPressed |
+                         QtWidgets.QAbstractItemView.AnyKeyPressed)
+
+  def span(self, row):
+    if self._drag and self._drag['row'] == row:
+      return self._drag['span']
+    name = self.item(row, 0).text()
+    value = _property_value(1, self.item(row, 1).text()) or 0.0
+    high = max(_SLIDER_MAX.get(name, 1), abs(value))
+    return (-high if value < 0 else 0, high)
+
+  def mousePressEvent(self, event):
+    super().mousePressEvent(event)
+    index = self.indexAt(event.position().toPoint())
+    if event.button() != Qt.LeftButton or index.column() != 1:
+      return
+    row = index.row()
+    value = _property_value(1, index.data()) or 0.0
+    self._drag = dict(row=row, span=self.span(row), value=value,
+                      x=event.position().x(), text=None)
+
+  def mouseMoveEvent(self, event):
+    drag = self._drag
+    if not drag:
+      index = self.indexAt(event.position().toPoint())
+      self.viewport().setCursor(Qt.SizeHorCursor if index.column() == 1 else Qt.ArrowCursor)
+      return super().mouseMoveEvent(event)
+    dx = event.position().x() - drag['x']
+    if not dx or (drag['text'] is None and abs(dx) < 3):
+      return
+    drag['x'] = event.position().x()
+    lo, hi = drag['span']
+    speed = 0.1 if event.modifiers() & Qt.ShiftModifier else 1.0
+    delta = dx * speed * (hi - lo) / max(1, self.columnWidth(1) - 16)
+    drag['value'] = min(hi, max(lo, drag['value'] + delta))
+    row = drag['row']
+    value = drag['value']
+    if self.item(row, 0).text() in _SWITCHES:
+      value = int(value >= 0.5)
+    drag['text'] = f'{value:.6g}'
+    self.preview.emit(row, 1, drag['text'])
+    self.viewport().update(self.visualItemRect(self.item(row, 1)))
+
+  def end_drag(self, commit=False):
+    drag, self._drag = self._drag, None
+    if drag and drag['text'] is not None:
+      if commit:
+        self.item(drag['row'], 1).setText(drag['text'])
+      self.finished.emit()
+      self.viewport().update()
+
+  def mouseReleaseEvent(self, event):
+    if event.button() == Qt.LeftButton:
+      self.end_drag(commit=True)
+    super().mouseReleaseEvent(event)
+
+  def keyPressEvent(self, event):
+    if self._drag and event.key() == Qt.Key_Escape:
+      self.end_drag()
+      return
+    super().keyPressEvent(event)
+
+  def focusOutEvent(self, event):
+    self.end_drag()
+    super().focusOutEvent(event)
+
+
 class PropertyDelegate(QtWidgets.QStyledItemDelegate):
   """Preview a temporary property without committing partial input."""
   preview = QtCore.Signal(int, int, str)
   finished = QtCore.Signal()
+
+  def paint(self, painter, option, index):
+    if index.column() != 1:
+      return super().paint(painter, option, index)
+    table = self.parent()
+    drag = table._drag
+    active = drag and drag['row'] == index.row()
+    opt = QtWidgets.QStyleOptionViewItem(option)
+    self.initStyleOption(opt, index)
+    if active and drag['text'] is not None:
+      opt.text = drag['text']
+    lo, hi = table.span(index.row())
+    ratio = ((_property_value(1, opt.text) or 0.0) - lo) / (hi - lo)
+    rect = opt.rect
+    opt.displayAlignment = Qt.AlignHCenter | Qt.AlignTop
+    table.style().drawControl(QtWidgets.QStyle.CE_ItemViewItem, opt, painter, table)
+    painter.save()
+    painter.setRenderHint(QtGui.QPainter.Antialiasing)
+    left, right, y = rect.left() + 8, rect.right() - 8, rect.bottom() - 5
+    x = round(left + ratio * (right - left))
+    color = opt.palette.highlightedText().color() if opt.state & (
+      QtWidgets.QStyle.State_Selected) else opt.palette.highlight().color()
+    track = QtGui.QColor(color if opt.state & QtWidgets.QStyle.State_Selected else opt.palette.text().color())
+    track.setAlpha(85)
+    painter.setPen(QtGui.QPen(track, 2))
+    painter.drawLine(left, y, right, y)
+    painter.setPen(QtGui.QPen(color, 2))
+    painter.drawLine(left, y, x, y)
+    painter.setBrush(color)
+    painter.drawEllipse(QtCore.QPoint(x, y), 3, 3)
+    painter.restore()
 
   def createEditor(self, parent, option, index):
     editor = QtWidgets.QLineEdit(parent)
@@ -225,6 +343,7 @@ class MaterialPanel(QtWidgets.QWidget):
 
   changed = QtCore.Signal(str)
   preview = QtCore.Signal(object, object)
+  colour_preview = QtCore.Signal(object, object)
 
   def __init__(self):
     super().__init__()
@@ -263,6 +382,10 @@ class MaterialPanel(QtWidgets.QWidget):
     f.addRow('Blending', self.blend)
     f.addRow('', self.alpha)
     f.addRow('Depth', self.depth)
+    self.skin_overrides = set()
+    self.colour = QtWidgets.QPushButton()
+    self.colour.clicked.connect(self._choose_colour)
+    f.addRow('Diffuse colour', self.colour)
     lay.addLayout(f)
 
     # Textures
@@ -289,7 +412,10 @@ class MaterialPanel(QtWidgets.QWidget):
     # Properties
     pb = QtWidgets.QGroupBox('Shader properties')
     pl = QtWidgets.QVBoxLayout(pb)
-    self.props = QtWidgets.QTableWidget(0, 3)
+    self.props = PropertyTable()
+    self.props.verticalHeader().setDefaultSectionSize(max(32, self.props.fontMetrics().height() + 14))
+    self.props.preview.connect(self._preview_property)
+    self.props.finished.connect(lambda: self.preview.emit(None, None))
     self.props.setHorizontalHeaderLabels(['Property', 'Value', 'Colour (C)'])
     self.props.horizontalHeader().setSectionResizeMode(
       0, QtWidgets.QHeaderView.Stretch)
@@ -332,8 +458,51 @@ class MaterialPanel(QtWidgets.QWidget):
     self.alpha.setChecked(material.alpha_tested)
     self.depth.setCurrentIndex(max(0, self.depth.findData(material.depth_mode)))
     self._fill_samplers()
+    self._update_colour()
     self._fill_props()
     self._loading = False
+
+  def set_skin_overrides(self, names):
+    self.skin_overrides = {name.lower() for name in names}
+    if self.material:
+      self._update_colour()
+
+  def _update_colour(self):
+    name = self.material.texture('txDiffuse') or ''
+    overridden = name.lower() in self.skin_overrides
+    rgba = None if overridden else convert.diffuse_colour(self.model, self.material)
+    self.colour.setEnabled(rgba is not None)
+    if rgba is None:
+      self.colour.setText('Skin texture' if overridden else 'Custom texture')
+      self.colour.setIcon(QtGui.QIcon())
+      return
+    colour = QtGui.QColor(*rgba)
+    swatch = QtGui.QPixmap(32, 16)
+    swatch.fill(colour)
+    self.colour.setIcon(QtGui.QIcon(swatch))
+    self.colour.setText(colour.name().upper() + '   Change…')
+
+  def _choose_colour(self):
+    rgba = convert.diffuse_colour(self.model, self.material)
+    if rgba is None:
+      return
+    dialog = QtWidgets.QColorDialog(QtGui.QColor(*rgba), self)
+    dialog.setWindowTitle('Diffuse colour — ' + self.material.name)
+    dialog.setOption(QtWidgets.QColorDialog.DontUseNativeDialog)
+    dialog.setOption(QtWidgets.QColorDialog.ShowAlphaChannel)
+    dialog.currentColorChanged.connect(
+      lambda colour: self.colour_preview.emit(self.material, colour.getRgbF()))
+    try:
+      if dialog.exec() == QtWidgets.QDialog.Accepted and self.colour.isEnabled():
+        selected = dialog.currentColor().getRgb()
+        if selected != rgba or not self.material.texture('txDiffuse'):
+          convert.set_diffuse_colour(self.model, self.material, selected)
+          self._fill_samplers()
+          self._update_colour()
+          self.changed.emit('colour')
+    finally:
+      self.colour_preview.emit(None, None)
+      dialog.deleteLater()
 
   def _update_hint(self):
     p = shaders.PRESETS.get(self.material.shader)
@@ -367,6 +536,7 @@ class MaterialPanel(QtWidgets.QWidget):
     self.samplers.resizeColumnToContents(0)
 
   def _fill_props(self):
+    self.props.end_drag()
     self.props.blockSignals(True)
     self.props.setRowCount(0)
     for p in self.material.properties:
@@ -378,6 +548,8 @@ class MaterialPanel(QtWidgets.QWidget):
       if hint:
         name.setToolTip(hint)
       val = QtWidgets.QTableWidgetItem(f'{p.a:g}')
+      val.setToolTip('Drag left or right. Hold Shift for 10x finer control. '
+                     'Double-click to type. Esc cancels.')
       col = QtWidgets.QTableWidgetItem(', '.join(f'{x:g}' for x in p.c))
       col.setToolTip('Value C (3 numbers), used as a colour by ksEmissive.')
       self.props.setItem(r, 0, name)
@@ -417,12 +589,14 @@ class MaterialPanel(QtWidgets.QWidget):
     if self._loading:
       return
     s.name = text.strip()
+    self._update_colour()
     self.changed.emit('textures')
 
   def _sampler_texture(self, s, text):
     if self._loading:
       return
     s.texture = text.strip()
+    self._update_colour()
     self.changed.emit('textures')
 
   def _add_sampler(self):
