@@ -90,26 +90,39 @@ def test_panel_simple_controls():
   app.processEvents()
 
 
-def test_searchable_material_combo():
+def test_search_combo_popup():
   pytest.importorskip('PySide6')
-  from PySide6 import QtWidgets
-  from acsdk.ui.panels import make_searchable
+  from PySide6 import QtCore, QtGui, QtWidgets
+  from PySide6.QtCore import Qt
+  from acsdk.ui.panels import SearchCombo
   app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-  combo = QtWidgets.QComboBox()
+  combo = SearchCombo()
   combo.addItems(['CarPaint  (ksPerPixelMultiMap)', 'Glass Windshield  (ksPerPixelSimpleRefl)',
                   'Glass Windshield Texture  (ksPerPixelSimpleRefl)', 'Chrome  (ksPerPixelReflection)'])
   combo.setCurrentIndex(0)
-  completer = make_searchable(combo)
   picked = []
   combo.activated.connect(picked.append)
-  completer.setCompletionPrefix('texture')            # typed, any case, mid-name
-  assert completer.completionCount() == 1
-  completer.setCompletionPrefix('glass')
-  assert completer.completionCount() == 2
-  completer.activated[str].emit('Glass Windshield Texture  (ksPerPixelSimpleRefl)')
+  combo.show()
+  combo.showPopup()
+  popup = combo._popup
+  assert popup.isVisible() and popup.search.text() == ''
+  assert popup.proxy.rowCount() == 4
+  popup.search.setText('TEXTURE')                    # any case, mid-name
+  assert popup.proxy.rowCount() == 1
+  popup.search.setText('glass')
+  assert popup.proxy.rowCount() == 2
+  QtWidgets.QApplication.sendEvent(popup.search, QtGui.QKeyEvent(
+    QtCore.QEvent.KeyPress, Qt.Key_Down, Qt.NoModifier))
+  QtWidgets.QApplication.sendEvent(popup.search, QtGui.QKeyEvent(
+    QtCore.QEvent.KeyPress, Qt.Key_Return, Qt.NoModifier))
   assert combo.currentIndex() == 2 and picked == [2]
-  combo.lineEdit().setText('nothing like this')
-  combo.lineEdit().editingFinished.emit()
-  assert combo.lineEdit().text() == 'Glass Windshield Texture  (ksPerPixelSimpleRefl)'
+  assert not popup.isVisible()
+  # typing on the closed box opens the search with that text
+  QtWidgets.QApplication.sendEvent(combo, QtGui.QKeyEvent(
+    QtCore.QEvent.KeyPress, Qt.Key_C, Qt.NoModifier, 'c'))
+  assert combo._popup.isVisible() and combo._popup.search.text() == 'c'
+  combo._popup.search.setText('nothing like this')
+  assert combo._popup.proxy.rowCount() == 0 and not combo._popup.empty.isHidden()
+  combo._popup.close()
   combo.deleteLater()
   app.processEvents()

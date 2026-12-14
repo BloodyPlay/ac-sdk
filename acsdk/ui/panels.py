@@ -91,9 +91,8 @@ class NodePanel(QtWidgets.QWidget):
     self.lod_out.setToolTip('Distance (m) after which the mesh is hidden. '
                             '0 = always drawn.')
     mat_row = QtWidgets.QHBoxLayout()
-    self.material = QtWidgets.QComboBox()
+    self.material = SearchCombo()
     self.material.currentIndexChanged.connect(self._material_changed)
-    make_searchable(self.material)
     self.mat_btn = QtWidgets.QPushButton('Edit')
     self.mat_btn.clicked.connect(
       lambda: self.edit_material.emit(self.material.currentIndex()))
@@ -381,41 +380,122 @@ def add_opacity_slider(dialog):
   return slider
 
 
-def make_searchable(combo, placeholder='Type to search…'):
-  """Lets a combo box be searched by typing: a popup lists the items whose
-  text contains what was typed (any case, anywhere in the name). Picking
-  one selects it and emits `activated` as a click in the list would; text
-  that matches nothing is put back. The full list still opens from the
-  arrow."""
-  combo.setEditable(True)
-  combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
-  completer = QtWidgets.QCompleter(combo.model(), combo)
-  completer.setCaseSensitivity(Qt.CaseInsensitive)
-  completer.setFilterMode(Qt.MatchContains)
-  completer.setCompletionMode(QtWidgets.QCompleter.PopupCompletion)
-  completer.setMaxVisibleItems(20)
-  combo.setCompleter(completer)
-  edit = combo.lineEdit()
-  edit.setPlaceholderText(combo.placeholderText() or placeholder)
-  edit.setClearButtonEnabled(True)
+class SearchCombo(QtWidgets.QComboBox):
+  """A combo box whose list opens with a search field on top: type any part
+  of a name (any case) to filter, Enter or a click picks, Esc closes.
+  Typing while the closed box has focus opens the list with that text.
+  Signals are the usual ones (`activated`, `currentIndexChanged`)."""
 
-  def chosen(text):
-    row = combo.findText(text, Qt.MatchFixedString)
+  def __init__(self, parent=None):
+    super().__init__(parent)
+    self._popup = None
+
+  def showPopup(self):
+    self._open('')
+
+  def keyPressEvent(self, event):
+    text = event.text()
+    if text and text.isprintable() and not event.modifiers() & (
+        Qt.ControlModifier | Qt.AltModifier):
+      self._open(text)
+      return
+    super().keyPressEvent(event)
+
+  def _open(self, text):
+    if self.count() == 0:
+      return
+    popup = _SearchPopup(self)
+    self._popup = popup
+    popup.search.setText(text)
+    popup.open_below(self)
+
+  def _pick(self, row):
     if row < 0:
       return
-    if row != combo.currentIndex():
-      combo.setCurrentIndex(row)
-    combo.activated.emit(row)
+    if row != self.currentIndex():
+      self.setCurrentIndex(row)
+    self.activated.emit(row)
 
-  def restore():
-    row = combo.currentIndex()
-    current = combo.itemText(row) if row >= 0 else ''
-    if edit.text() != current:
-      with QtCore.QSignalBlocker(edit):
-        edit.setText(current)
-  completer.activated[str].connect(chosen)
-  edit.editingFinished.connect(restore)
-  return completer
+
+class _SearchPopup(QtWidgets.QFrame):
+  def __init__(self, combo):
+    super().__init__(combo, Qt.Popup)
+    self.combo = combo
+    self.setFrameShape(QtWidgets.QFrame.StyledPanel)
+    lay = QtWidgets.QVBoxLayout(self)
+    lay.setContentsMargins(4, 4, 4, 4)
+    lay.setSpacing(4)
+    self.search = QtWidgets.QLineEdit()
+    self.search.setPlaceholderText('Search…')
+    self.search.setClearButtonEnabled(True)
+    self.proxy = QtCore.QSortFilterProxyModel(self)
+    self.proxy.setSourceModel(combo.model())
+    self.proxy.setFilterCaseSensitivity(Qt.CaseInsensitive)
+    self.proxy.setFilterKeyColumn(combo.modelColumn())
+    self.list = QtWidgets.QListView()
+    self.list.setModel(self.proxy)
+    self.list.setUniformItemSizes(True)
+    self.list.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+    self.empty = QtWidgets.QLabel('Nothing found')
+    self.empty.setAlignment(Qt.AlignCenter)
+    self.empty.hide()
+    lay.addWidget(self.search)
+    lay.addWidget(self.list, 1)
+    lay.addWidget(self.empty)
+    self.search.textChanged.connect(self._filter)
+    self.search.installEventFilter(self)
+    self.list.clicked.connect(self._accept_index)
+    self.list.activated.connect(self._accept_index)
+
+  def open_below(self, combo):
+    self._filter(self.search.text())
+    width = max(combo.width(), self.list.sizeHintForColumn(0) + 40)
+    rows = min(max(self.proxy.rowCount(), 1), 16)
+    height = self.search.sizeHint().height() + rows * max(
+      self.list.sizeHintForRow(0), 18) + 18
+    pos = combo.mapToGlobal(QtCore.QPoint(0, combo.height()))
+    screen = combo.screen().availableGeometry() if combo.screen() else None
+    if screen is not None and pos.y() + height > screen.bottom():
+      pos.setY(max(screen.top(), combo.mapToGlobal(QtCore.QPoint(0, 0)).y() - height))
+    self.setGeometry(pos.x(), pos.y(), width, height)
+    self.show()
+    self.search.setFocus()
+    self.search.end(False)
+
+  def _filter(self, text):
+    self.proxy.setFilterFixedString(text.strip())
+    count = self.proxy.rowCount()
+    self.empty.setVisible(count == 0)
+    if count:
+      row = 0
+      cur = self.combo.currentIndex()
+      if not text.strip() and cur >= 0:
+        idx = self.proxy.mapFromSource(self.combo.model().index(cur, self.combo.modelColumn()))
+        row = idx.row() if idx.isValid() else 0
+      self.list.setCurrentIndex(self.proxy.index(row, 0))
+      self.list.scrollTo(self.proxy.index(row, 0),
+                         QtWidgets.QAbstractItemView.PositionAtCenter)
+
+  def eventFilter(self, obj, event):
+    if obj is self.search and event.type() == QtCore.QEvent.KeyPress:
+      key = event.key()
+      if key in (Qt.Key_Down, Qt.Key_Up, Qt.Key_PageDown, Qt.Key_PageUp):
+        QtWidgets.QApplication.sendEvent(self.list, event)
+        return True
+      if key in (Qt.Key_Return, Qt.Key_Enter):
+        self._accept_index(self.list.currentIndex())
+        return True
+      if key == Qt.Key_Escape:
+        self.close()
+        return True
+    return super().eventFilter(obj, event)
+
+  def _accept_index(self, index):
+    if not index.isValid():
+      return
+    row = self.proxy.mapToSource(index).row()
+    self.close()
+    self.combo._pick(row)
 
 
 DARK_VALUE = 48     # HSV value (0-255) below which a colour reads as black
