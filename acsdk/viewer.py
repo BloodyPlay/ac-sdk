@@ -476,11 +476,12 @@ void main() {
     vec3 env = sky(reflect(-v, n)) * mix(0.55, 1.0, sh);
     if (game) env = tonemap(env) * 0.75;   // a track cubemap, in display values
     if (game && uBlend) {
-      // AC glass: the lit colour is see-through (texture alpha), the
-      // highlight and the reflection go on top at full strength, which
-      // makes windows milky at an angle against a bright sky.
-      vec3 over = col - litPart + env * f;
-      vec3 glass = acDisplay((litPart + albedo * uEmissive) * base.a + over);
+      // AC glass: alpha only decides how much of what is behind shows
+      // through; the lit colour, highlight and reflection are added in
+      // full. A light glass colour therefore reads white at any alpha and
+      // AC glass is made dark (matches in-game shots: #cecfce at 30 %
+      // looks opaque white, #666666 at 17 % a grey haze).
+      vec3 glass = acDisplay(col + albedo * uEmissive + env * f);
       if (uHighlight) glass = mix(glass, vec3(1.0, 0.55, 0.12) * max(base.a, 0.6), 0.45);
       fragColor = vec4(glass, clamp(base.a, 0.0, 1.0));
       return;

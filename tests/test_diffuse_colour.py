@@ -140,3 +140,40 @@ def test_light_see_through_material_is_flagged():
   convert.set_diffuse_colour(model, dark, (12, 14, 16, 110))
   hits = [i.target for i in validate.validate(model) if 'light colour' in i.message]
   assert hits == ['Glass']
+
+
+def test_opacity_slider_in_dialog_and_panel():
+  pytest = __import__('pytest')
+  pytest.importorskip('PySide6')
+  from PySide6 import QtGui, QtWidgets
+  from acsdk.ui.panels import MaterialPanel, add_opacity_slider
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+  dialog = QtWidgets.QColorDialog(QtGui.QColor(173, 186, 214, 76))
+  dialog.setOption(QtWidgets.QColorDialog.DontUseNativeDialog)
+  dialog.setOption(QtWidgets.QColorDialog.ShowAlphaChannel)
+  dialog.setCurrentColor(QtGui.QColor(173, 186, 214, 76))
+  slider = add_opacity_slider(dialog)
+  assert slider.value() == 30
+  slider.setValue(45)
+  assert dialog.currentColor().alpha() == 115
+  dialog.setCurrentColor(QtGui.QColor(10, 10, 10, 255))
+  assert slider.value() == 100
+  dialog.deleteLater()
+
+  glass = kn5.Material('Glass', shader='ksPerPixelSimpleRefl', blend=kn5.BLEND_ALPHA)
+  model = kn5.KN5(materials=[glass], root=kn5.Node(kn5.NODE, 'root'))
+  convert.set_diffuse_colour(model, glass, (12, 14, 16, 76))
+  panel = MaterialPanel()
+  previews, kinds = [], []
+  panel.colour_preview.connect(lambda m, c: previews.append(c))
+  panel.changed.connect(kinds.append)
+  panel.show_material(glass, model)
+  assert panel.opacity.value() == pytest.approx(76 / 255, abs=0.005)   # whole %
+  panel.opacity.spin.setValue(50)
+  assert previews[-1][3] == pytest.approx(0.5)
+  assert convert.diffuse_colour(model, glass)[3] == 76    # not committed yet
+  panel._opacity_timer.timeout.emit()
+  assert convert.diffuse_colour(model, glass) == (12, 14, 16, 128)
+  assert kinds[-1] == 'colour' and previews[-1] is None
+  panel.deleteLater()
+  app.processEvents()

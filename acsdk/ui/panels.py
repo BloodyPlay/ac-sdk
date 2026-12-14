@@ -337,6 +337,49 @@ class PropertyDelegate(QtWidgets.QStyledItemDelegate):
     super().destroyEditor(editor, index)
 
 
+def add_opacity_slider(dialog):
+  """An Opacity 0-100 % slider under QColorDialog's own colour controls,
+  kept in step with its Alpha channel (0-255) box."""
+  row = QtWidgets.QWidget(dialog)
+  lay = QtWidgets.QHBoxLayout(row)
+  lay.setContentsMargins(0, 4, 0, 4)
+  label = QtWidgets.QLabel('Opacity')
+  slider = QtWidgets.QSlider(Qt.Horizontal)
+  slider.setRange(0, 100)
+  value = QtWidgets.QLabel()
+  value.setMinimumWidth(48)
+  lay.addWidget(label)
+  lay.addWidget(slider, 1)
+  lay.addWidget(value)
+  row.setToolTip('Alpha channel in percent. For glass: how much of what is '
+                 'behind is hidden.')
+  busy = {'on': False}
+
+  def show(colour):
+    pct = round(colour.alpha() / 2.55)
+    value.setText(f'{pct} %')
+    if not busy['on']:
+      with QtCore.QSignalBlocker(slider):
+        slider.setValue(pct)
+
+  def moved(pct):
+    c = QtGui.QColor(dialog.currentColor())
+    c.setAlpha(round(pct * 2.55))
+    busy['on'] = True
+    try:
+      dialog.setCurrentColor(c)
+    finally:
+      busy['on'] = False
+    value.setText(f'{pct} %')
+  slider.valueChanged.connect(moved)
+  dialog.currentColorChanged.connect(show)
+  show(dialog.currentColor())
+  main = dialog.layout()
+  if main is not None:
+    main.insertWidget(max(main.count() - 1, 0), row)
+  return slider
+
+
 DARK_VALUE = 48     # HSV value (0-255) below which a colour reads as black
 LIFTED_VALUE = 200
 
@@ -422,6 +465,19 @@ class MaterialPanel(QtWidgets.QWidget):
     self.colour = QtWidgets.QPushButton()
     self.colour.clicked.connect(self._choose_colour)
     f.addRow('Diffuse colour', self.colour)
+    from .wheel_window import ValueRow
+    self.opacity = ValueRow(0, 100, '%', decimals=0, scale=100, step=1)
+    self.opacity.setToolTip('Alpha of the diffuse colour. Used by Alpha blend '
+                            'materials (glass): how much of what is behind is '
+                            'hidden. In AC the glass colour is added in full, '
+                            'so keep glass dark.')
+    self.opacity.edited.connect(self._opacity_edited)
+    self._opacity_timer = QtCore.QTimer(self)
+    self._opacity_timer.setSingleShot(True)
+    self._opacity_timer.setInterval(250)
+    self._opacity_timer.timeout.connect(self._commit_opacity)
+    self._opacity_value = None
+    f.addRow('Opacity', self.opacity)
     lay.addLayout(f)
 
     # Textures
@@ -530,6 +586,9 @@ class MaterialPanel(QtWidgets.QWidget):
     overridden = name.lower() in self.skin_overrides
     rgba = None if overridden else convert.diffuse_colour(self.model, self.material)
     self.colour.setEnabled(rgba is not None)
+    self.opacity.setEnabled(rgba is not None)
+    if rgba is not None and not self.opacity.slider.isSliderDown():
+      self.opacity.set_value(rgba[3] / 255)
     if rgba is None:
       self.colour.setText('Skin texture' if overridden else 'Custom texture')
       self.colour.setIcon(QtGui.QIcon())
@@ -548,7 +607,9 @@ class MaterialPanel(QtWidgets.QWidget):
     dialog.setWindowTitle('Diffuse colour — ' + self.material.name)
     dialog.setOption(QtWidgets.QColorDialog.DontUseNativeDialog)
     dialog.setOption(QtWidgets.QColorDialog.ShowAlphaChannel)
+    dialog.setCurrentColor(QtGui.QColor(*rgba))   # the option resets alpha
     lift_dark_picks(dialog)
+    add_opacity_slider(dialog)
     dialog.currentColorChanged.connect(
       lambda colour: self.colour_preview.emit(self.material, colour.getRgbF()))
     try:
@@ -562,6 +623,32 @@ class MaterialPanel(QtWidgets.QWidget):
     finally:
       self.colour_preview.emit(None, None)
       dialog.deleteLater()
+
+  def _opacity_edited(self, value):
+    if self._loading or not self.material:
+      return
+    rgba = convert.diffuse_colour(self.model, self.material)
+    if rgba is None:
+      return
+    self._opacity_value = value
+    self.colour_preview.emit(self.material, (rgba[0] / 255, rgba[1] / 255,
+                                             rgba[2] / 255, value))
+    self._opacity_timer.start()
+
+  def _commit_opacity(self):
+    value, self._opacity_value = self._opacity_value, None
+    if value is None or not self.material:
+      return
+    rgba = convert.diffuse_colour(self.model, self.material)
+    if rgba is None:
+      return
+    alpha = max(0, min(255, round(value * 255)))
+    if alpha != rgba[3]:
+      convert.set_diffuse_colour(self.model, self.material, (*rgba[:3], alpha))
+      self._fill_samplers()
+      self._update_colour()
+      self.changed.emit('colour')
+    self.colour_preview.emit(None, None)
 
   def _update_hint(self):
     p = shaders.PRESETS.get(self.material.shader)
