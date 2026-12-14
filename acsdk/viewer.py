@@ -58,7 +58,10 @@ def missing_texture(size=64, cells=8):
 class Batch:
   """All meshes sharing one material, in one vertex/index buffer."""
   __slots__ = ('material', 'vertices', 'indices', 'ranges', 'textures',
-               'ghost')
+               'ghost', 'source')
+
+  def __init__(self):
+    self.source = None     # model holding the textures (None: the car)
 
 
 class Scene:
@@ -109,8 +112,12 @@ def _decode_file_cached(path):
   return _TEX_CACHE[key]
 
 
+DRIVER_RANGE = -2          # mesh index of the driver's ranges
+DRIVER_PREFIX = 'driver/'  # texture names of the driver in scene.decoded
+
+
 def build_from_model(model, mesh_offsets=None, ghosts=None,
-                     skin_dir=None) -> Scene:
+                     skin_dir=None, driver=None) -> Scene:
   """Builds a renderable scene from an in-memory kn5.KN5 model.
 
   `scene.mesh_nodes[i]` is the kn5.Node drawn as mesh index i.
@@ -118,7 +125,8 @@ def build_from_model(model, mesh_offsets=None, ghosts=None,
   wheels where the car's physics data puts them). `ghosts` is a list of
   (positions, normals, indices) drawn as translucent overlays. `skin_dir`
   is a skins/<name> folder whose files replace textures of the same name,
-  as in the game.
+  as in the game. `driver` is (driver kn5 model, [(mesh, positions, normals,
+  tangents)]) from acsdk.driver.posed_driver: drawn, not pickable.
   """
   mesh_offsets = mesh_offsets or {}
   scene = Scene()
@@ -178,6 +186,8 @@ def build_from_model(model, mesh_offsets=None, ghosts=None,
     b.ranges = ranges
     b.ghost = False
     scene.batches.append(b)
+  if driver is not None:
+    _add_driver(scene, *driver)
   for gpos, gnrm, gidx in ghosts or []:
     vv = np.zeros((len(gpos), 11), np.float32)
     vv[:, 0:3] = gpos
@@ -198,6 +208,46 @@ def build_from_model(model, mesh_offsets=None, ghosts=None,
                  'triangles': n_tris, 'materials': len(model.materials),
                  'textures': len(model.textures)}
   return scene
+
+
+def _add_driver(scene, driver_model, parts):
+  import copy
+  groups = {}
+  for node, pos, nrm, tan in parts:
+    groups.setdefault(node.material, []).append((node, pos, nrm, tan))
+  for mat_id, items in groups.items():
+    src = driver_model.materials[mat_id] \
+      if 0 <= mat_id < len(driver_model.materials) else None
+    mat = copy.deepcopy(src) if src is not None else None
+    if mat is not None:
+      for smp in mat.samplers:
+        if smp.texture:
+          smp.texture = DRIVER_PREFIX + smp.texture
+    verts, idx = [], []
+    base = 0
+    for node, pos, nrm, tan in items:
+      vv = np.zeros((len(pos), 11), np.float32)
+      vv[:, 0:3] = pos
+      vv[:, 3:6] = nrm
+      vv[:, 6:8] = node.vertices['uv']
+      vv[:, 8:11] = tan
+      ii = node.indices.astype(np.uint32)
+      if len(ii) and ii.max() >= len(vv):
+        continue
+      ii = ii[:len(ii) - len(ii) % 3]
+      verts.append(vv)
+      idx.append(ii + base)
+      base += len(vv)
+    if not verts:
+      continue
+    b = Batch()
+    b.material = mat
+    b.vertices = np.concatenate(verts)
+    b.indices = np.concatenate(idx)
+    b.ranges = [(DRIVER_RANGE, 0, len(b.indices))]
+    b.ghost = False
+    b.source = driver_model
+    scene.batches.append(b)
 
 
 def _skin_files(skin_dir):
@@ -226,14 +276,18 @@ def decode_textures(scene, model, skin_dir=None):
         continue
       if s.texture in scene.decoded:
         continue
-      sp = skin.get(s.texture.lower())
+      source, name = model, s.texture
+      if b.source is not None and name.startswith(DRIVER_PREFIX):
+        source, name = b.source, name[len(DRIVER_PREFIX):]
+      sp = skin.get(name.lower())
       if sp:
         res = _decode_file_cached(sp)
         if res:
           scene.decoded[s.texture] = res
-          scene.skin_overrides.append(s.texture)
+          if source is model:
+            scene.skin_overrides.append(s.texture)
           continue
-      t = model.texture(s.texture)
+      t = source.texture(name)
       scene.decoded[s.texture] = _decode_cached(t) if t else None
 
 
@@ -533,6 +587,7 @@ class ModelView(QOpenGLWidget):
     self.environment = 'sky'      # 'sky' or 'studio'
     self.lit = True
     self.show_ghosts = True
+    self.show_driver = True
     self.yaw = math.radians(35)
     self.pitch = math.radians(14)
     self.distance = 5.0
@@ -724,7 +779,8 @@ class ModelView(QOpenGLWidget):
     for g in self._gl_batches:
       out = []
       for mi, off, cnt in g.src.ranges:
-        if cnt == 0 or (mi < 0 and not self.show_ghosts) or \
+        if cnt == 0 or (mi == -1 and not self.show_ghosts) or \
+            (mi == DRIVER_RANGE and not self.show_driver) or \
             (mi >= 0 and (mi >= len(self.visible) or not self.visible[mi])):
           continue
         sel = mi in self.selected

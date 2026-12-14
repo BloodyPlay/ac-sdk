@@ -176,6 +176,16 @@ class Editor(QtWidgets.QMainWindow):
     self.car_window = None
     self.data_window = None
     self.wheel_window = None
+    self.driver_window = None
+    self.car_driver = None          # acsdk.driver.CarDriver of the car
+    self._driver_models = {}        # path -> driver kn5 model
+    self._driver_model = None
+    self._driver_note = ''
+    self._driver_delta = None       # unsaved move from Driver position
+    self._driver_timer = QtCore.QTimer(self)
+    self._driver_timer.setSingleShot(True)
+    self._driver_timer.setInterval(40)
+    self._driver_timer.timeout.connect(self._rebuild_view)
     self._wheel_timer = QtCore.QTimer(self)
     self._wheel_timer.setSingleShot(True)
     self._wheel_timer.setInterval(60)
@@ -256,6 +266,15 @@ class Editor(QtWidgets.QMainWindow):
                               'Ctrl+Shift+W',
                               'Wheel offset, track, height and body position '
                               '(car.ini, suspensions.ini) with live preview')
+    self.a_driver = self._act('Driver position…', self.open_driver_window,
+                              'Ctrl+Shift+D',
+                              'Move the driver in the car (driver_base_pos.knh, '
+                              'steer.ksanim) with live preview')
+    self.a_show_driver = self._act('Show driver', self._toggle_driver, None,
+                                   'Draw the driver from content/driver, posed '
+                                   'as in the game')
+    self.a_show_driver.setCheckable(True)
+    self.a_show_driver.setChecked(True)
     self.a_save_car = self._act('Save car mod as…', self.save_car_as,
                                 'Ctrl+Shift+S',
                                 'Choose where the car folder is saved')
@@ -292,10 +311,11 @@ class Editor(QtWidgets.QMainWindow):
       self.m_view.addAction(a)
     self.m_view.addSeparator()
     m_car = mb.addMenu('&Car')
-    for a in (self.a_car, self.a_data, self.a_wheels, self.a_base, None,
+    for a in (self.a_car, self.a_data, self.a_wheels, self.a_driver,
+              self.a_base, None,
               self.a_align,
               self.a_sag,
-              self.a_ghosts,
+              self.a_ghosts, self.a_show_driver,
               None, self.a_save_car, self.a_open_car, self.a_show_car):
       m_car.addSeparator() if a is None else m_car.addAction(a)
     mb.addMenu('&Help').addAction(self.a_about)
@@ -306,7 +326,7 @@ class Editor(QtWidgets.QMainWindow):
     self._main_tb = tb
     for a in (self.a_open_fbx, self.a_open_kn5, self.a_reimport, None,
               self.a_save, self.a_export, None, self.a_car, self.a_data, self.a_wheels,
-              None,
+              self.a_driver, None,
               self.a_fit, self.a_tex,
               self.a_lit, self.a_shadows, self.a_ground, self.a_sky,
               self.a_wire):
@@ -510,6 +530,9 @@ class Editor(QtWidgets.QMainWindow):
       a.setEnabled(has)
     for a in (self.a_data, self.a_wheels, self.a_show_car, self.a_base):
       a.setEnabled(has and self.car is not None)
+    self.a_driver.setEnabled(has and self.car is not None and
+                             self.car_driver is not None and self.car_driver.ok)
+    self.a_show_driver.setEnabled(self._driver_model is not None)
     for a in (self.a_align, self.a_ghosts, self.a_sag):
       a.setEnabled(has and self.layout is not None)
     self.a_reimport.setEnabled(has and self.source_kind == 'fbx')
@@ -758,6 +781,7 @@ class Editor(QtWidgets.QMainWindow):
         self.car is not None:
       self.data_window.set_folder(self.car.data_dir, self.car.car_id)
     self._sync_wheel_window()
+    self._sync_driver_window()
 
   # Saving ------------------------------------------------------------------
   def _settings_payload(self):
@@ -895,6 +919,7 @@ class Editor(QtWidgets.QMainWindow):
     if self.data_window is not None and self.data_window.isVisible():
       self.data_window.set_folder(self.car.data_dir, self.car.car_id)
     self._sync_wheel_window()
+    self._sync_driver_window()
     return True
 
   def build_car_base(self):
@@ -943,6 +968,7 @@ class Editor(QtWidgets.QMainWindow):
     if self.data_window is not None and self.data_window.isVisible():
       self.data_window.set_folder(self.car.data_dir, self.car.car_id)
     self._sync_wheel_window()
+    self._sync_driver_window()
     self._show_base_report(rep)
     self._check_car_health()
 
@@ -1063,7 +1089,7 @@ class Editor(QtWidgets.QMainWindow):
                                      'discarded for the newly loaded car.', 8000)
 
   def _preview_wheels(self):
-    self._compute_physics()
+    self._compute_physics(driver=False)
     self._rebuild_view()
 
   def _wheels_saved(self):
@@ -1597,8 +1623,11 @@ class Editor(QtWidgets.QMainWindow):
     except Exception as exc:     # never stop polling because of one bad save
       self.statusBar().showMessage(f'Could not apply car data: {exc}', 8000)
 
-  def _compute_physics(self):
-    """Reads the car's data folder: where the game puts the wheels."""
+  def _compute_physics(self, driver=True):
+    """Reads the car's data folder: where the game puts the wheels (and,
+    with `driver`, the driver)."""
+    if driver:
+      self._load_driver()
     self.layout = None
     self._watch_data()
     if self.model is None or self.car is None:
@@ -1630,7 +1659,8 @@ class Editor(QtWidgets.QMainWindow):
       ghosts = carphysics.ghost_tyres(self.layout)
     try:
       scene = viewer.build_from_model(self.model, offsets, ghosts,
-                                      self.skin_box.currentData())
+                                      self.skin_box.currentData(),
+                                      self._posed_driver())
     except Exception as exc:
       self._error('Viewport', f'{exc}\n\n{traceback.format_exc()}')
       return
@@ -1653,6 +1683,108 @@ class Editor(QtWidgets.QMainWindow):
   def _toggle_wire(self, on):
     self.view.wireframe = on
     self.view.update()
+
+  # Driver -----------------------------------------------------------------
+  def _ac_dir(self):
+    if self.car is not None:
+      up = os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(self.car.work_dir))))
+      if carfolder.is_ac_dir(up):
+        return up
+    d = self.settings.value('ac_dir') or carfolder.find_ac_dir()
+    return d if carfolder.is_ac_dir(d) else None
+
+  def _load_driver(self):
+    from .. import driver as drv
+    self.car_driver = self._driver_model = None
+    self._driver_note = ''
+    if self.car is None or self.model is None:
+      return
+    try:
+      cd = drv.CarDriver.load(self.car.work_dir)
+    except Exception as exc:       # a broken file must not stop loading
+      self._driver_note = f'Could not read the driver: {exc}'
+      return
+    self.car_driver = cd
+    if not cd.model_name:
+      return
+    path, fallback = drv.find_driver_model(self._ac_dir(), cd.model_name)
+    if path is None:
+      self._driver_note = (f'content/driver/{cd.model_name}.kn5 was not found, '
+                           'so the driver is not shown.')
+      return
+    if fallback:
+      self._driver_note = (f'content/driver/{cd.model_name}.kn5 is missing; '
+                           'showing driver.kn5 instead.')
+    try:
+      model = self._driver_models.get(path)
+      if model is None:
+        model = kn5.read(path)
+        self._driver_models = {path: model}
+      self._driver_model = model
+    except Exception as exc:
+      self._driver_note = f'Could not read {os.path.basename(path)}: {exc}'
+
+  def _posed_driver(self):
+    if self._driver_model is None or self.car_driver is None or \
+        not self.car_driver.ok or not self.a_show_driver.isChecked():
+      return None
+    from .. import driver as drv
+    cd = self.car_driver
+    if self._driver_delta is not None:
+      cd = cd.moved(self._driver_delta)
+    try:
+      return self._driver_model, drv.posed_driver(self._driver_model, cd)
+    except Exception as exc:
+      self.statusBar().showMessage(f'Could not pose the driver: {exc}', 8000)
+      return None
+
+  def _toggle_driver(self, on):
+    self._rebuild_view()
+
+  def open_driver_window(self):
+    if self.car_driver is None or not self.car_driver.ok:
+      return
+    from .driver_window import DriverWindow
+    if self.driver_window is None:
+      w = DriverWindow(self)
+      w.preview.connect(self._driver_preview)
+      w.saved.connect(self._driver_saved)
+      self.driver_window = w
+    if not self.driver_window.dirty:
+      sign = carphysics.front_sign_of(carcheck.analyze(self.model))
+      notes = [self._driver_note] if self._driver_note else []
+      self.driver_window.set_driver(self.car_driver, sign, notes)
+    if not self.a_show_driver.isChecked():
+      self.a_show_driver.setChecked(True)
+      self._rebuild_view()
+    self.driver_window.show()
+    self.driver_window.raise_()
+    self.driver_window.activateWindow()
+
+  def _driver_preview(self, delta):
+    import numpy as np
+    self._driver_delta = None if not np.any(np.abs(delta) > 1e-9) else delta
+    self._driver_timer.start()
+
+  def _driver_saved(self):
+    self._driver_delta = None
+    self._load_driver()            # the files on disk are the truth now
+    if self.driver_window is not None and self.car_driver is not None:
+      self.driver_window.car_driver = self.car_driver
+    self._rebuild_view()
+    self.statusBar().showMessage('Driver position saved.', 6000)
+
+  def _sync_driver_window(self):
+    w = self.driver_window
+    if w is not None and w.isVisible():
+      self._driver_delta = None
+      if self.car_driver is not None and self.car_driver.ok:
+        sign = carphysics.front_sign_of(carcheck.analyze(self.model))
+        w.set_driver(self.car_driver, sign,
+                     [self._driver_note] if self._driver_note else [])
+      else:
+        w.hide()
 
   def _toggle_align(self, on):
     self._rebuild_view()
