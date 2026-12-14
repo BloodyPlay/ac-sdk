@@ -82,3 +82,47 @@ def test_pitch(tmp_path):
   expect = np.array([0.2 + (y * np.cos(a) - z * np.sin(a)),
                      -0.1 + (y * np.sin(a) + z * np.cos(a))])
   np.testing.assert_allclose(lay.positions['WHEEL_LF'][1:], expect, atol=1e-9)
+
+
+def _tyre_centre(model, offsets, name):
+  from acsdk import carcheck
+  node = next(n for n, _w, _p in model.root.walk() if n.name == name)
+  world = next(w for n, w, _p in model.root.walk() if n is node)
+  pos = node.vertices['pos'].astype(np.float64) @ world[:3, :3] + world[3, :3]
+  pos = pos + offsets.get(id(node), 0)
+  return (pos.min(axis=0) + pos.max(axis=0)) / 2
+
+
+def test_align_uses_tyre_centre_not_empty_origin(tmp_path):
+  """WHEEL_ empties placed off the tyre in the 3D editor: the preview must
+  still put the tyre on the physics tyre, as Export KN5 does."""
+  from acsdk import carcheck
+  from tests.test_carcheck import _car
+  (tmp_path / 'suspensions.ini').write_text(SUSP)
+  (tmp_path / 'car.ini').write_text(CAR)
+  model = _car(offset_lf=(0, 0.03, -0.17))
+  report = carcheck.analyze(model)
+  lay = carphysics.load_layout(str(tmp_path), carphysics.front_sign_of(report),
+                               with_sag=False)
+  offsets = carphysics.mesh_offsets(model, report, lay)
+  for c in carphysics.CORNERS:
+    np.testing.assert_allclose(_tyre_centre(model, offsets, f'TYRE_{c}'),
+                               lay.positions[f'WHEEL_{c}'], atol=1e-5)
+
+
+def test_align_moves_tyres_left_in_susp_with_the_wheel(tmp_path):
+  from acsdk import carcheck
+  from tests.test_carcheck import _car
+  (tmp_path / 'suspensions.ini').write_text(SUSP)
+  (tmp_path / 'car.ini').write_text(CAR)
+  model = _car()
+  nodes = {n.name: n for n, _w, _p in model.root.walk()}
+  tyre = nodes['TYRE_LF']
+  nodes['WHEEL_LF'].children.remove(tyre)
+  nodes['SUSP_LF'].children.append(tyre)
+  report = carcheck.analyze(model)
+  lay = carphysics.load_layout(str(tmp_path), carphysics.front_sign_of(report),
+                               with_sag=False)
+  offsets = carphysics.mesh_offsets(model, report, lay)
+  np.testing.assert_allclose(_tyre_centre(model, offsets, 'TYRE_LF'),
+                             lay.positions['WHEEL_LF'], atol=1e-5)
