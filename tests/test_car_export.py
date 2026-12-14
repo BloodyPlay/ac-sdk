@@ -26,6 +26,9 @@ def test_wheel_repair_before_write(tmp_path, monkeypatch, export):
   convert.set_diffuse_colour(model, model.materials[0], (213, 255, 3, 255))
   kn5.write(model, source)
   (tmp_path / 'data').mkdir()
+  if export:
+    (tmp_path / 'data/lods.ini').write_text('[LOD_0]\nFILE=export.kn5\n')
+    target.write_bytes(b'old model')
   from acsdk.ui.export_report import ExportReport
   dialogs = []
 
@@ -36,7 +39,7 @@ def test_wheel_repair_before_write(tmp_path, monkeypatch, export):
   monkeypatch.setattr(ExportReport, 'exec', read_report)
   warnings = []
   monkeypatch.setattr(QtWidgets.QFileDialog, 'getSaveFileName',
-                      lambda *args: (str(target), ''))
+                      lambda *args: (args[2], ''))
   monkeypatch.setattr(QtWidgets.QMessageBox, 'warning',
                       lambda _, title, text, *args: warnings.append(text))
   monkeypatch.setattr(editor, '_error', lambda *args: pytest.fail(str(args)))
@@ -47,6 +50,9 @@ def test_wheel_repair_before_write(tmp_path, monkeypatch, export):
     assert not warnings
     assert (tmp_path / 'collider.kn5').exists()
     if export:
+      backup, = tmp_path.glob('export.kn5.*.bak')
+      assert backup.read_bytes() == b'old model'
+      assert backup.name in dialogs[0]
       assert 'Rebuilt missing collider.kn5' in dialogs[0]
       assert 'steer.ksanim' in dialogs[0]
       assert 'WHEEL_LF' in dialogs[0]

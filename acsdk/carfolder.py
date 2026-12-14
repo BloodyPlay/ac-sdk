@@ -24,6 +24,8 @@ import re
 import shutil
 import sys
 import tempfile
+from contextlib import contextmanager
+from datetime import datetime
 
 from . import kn5
 from .acdata import IniDoc
@@ -126,6 +128,52 @@ def lods_model(folder):
     return None
   f = IniDoc.load(p).get('LOD_0', 'FILE')
   return f or None
+
+
+def export_default(source, car=None, previous=None):
+  """Prefer the current car's LOD_0, even when editing another KN5."""
+  saved = car is not None and car.saved
+  folder = car.work_dir if saved else os.path.dirname(os.path.abspath(source))
+  try:
+    name = (lods_model(folder) or '').strip()
+  except OSError:
+    name = ''
+  # A car's INI must never redirect replacement outside its own folder.
+  if (re.fullmatch(r'[^\\/:*?"<>|\x00-\x1f]+\.kn5', name, re.I)
+      and name.lower() != 'collider.kn5'):
+    target = os.path.join(folder, name)
+    if not os.path.islink(target):
+      return target
+  if previous and not previous.lower().endswith('_edited.kn5'):
+    return previous
+  return car.model_path if saved else os.path.splitext(source)[0] + '.kn5'
+
+
+@contextmanager
+def staged_export(model, path):
+  """Prepare a complete KN5 and a unique backup before any car repairs."""
+  folder = os.path.dirname(os.path.abspath(path))
+  stage = tempfile.NamedTemporaryFile(dir=folder, suffix='.tmp', delete=False)
+  try:
+    with stage:
+      kn5.write(model, stage)
+    backup = None
+    if os.path.exists(path):
+      stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+      backup = f'{path}.{stamp}.bak'
+      with open(path, 'rb') as src, open(backup, 'xb') as dst:
+        try:
+          shutil.copyfileobj(src, dst)
+          dst.flush()
+        except Exception:
+          dst.close()
+          os.unlink(backup)
+          raise
+    yield backup
+    os.replace(stage.name, path)
+  finally:
+    if os.path.exists(stage.name):
+      os.unlink(stage.name)
 
 
 def find_model(folder):

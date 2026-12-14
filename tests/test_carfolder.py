@@ -2,6 +2,7 @@ import json
 import os
 
 import numpy as np
+import pytest
 
 from acsdk import carfolder, kn5
 from acsdk.acdata import IniDoc
@@ -70,3 +71,44 @@ def test_donor(tmp_path):
     assert False
   except FileNotFoundError as exc:
     assert 'data.acd' in str(exc)
+
+
+def test_export_default(tmp_path):
+  source = str(tmp_path / 'model.kn5')
+  old = str(tmp_path / 'model_edited.kn5')
+  assert carfolder.export_default(source, previous=old) == source
+  folder = tmp_path / 'car'
+  (folder / 'data').mkdir(parents=True)
+  car = carfolder.CarProject('car', str(folder), saved=True)
+  ini = folder / 'data/lods.ini'
+  ini.write_text('[LOD_1]\nFILE=low.kn5\n[LOD_0]\nFILE=main.kn5\n')
+  assert carfolder.export_default(source, car, old) == str(folder / 'main.kn5')
+  for bad in ('../other.kn5', r'..\other.kn5', 'C:other.kn5', 'collider.kn5', 'x.txt'):
+    ini.write_text('[LOD_0]\nFILE=' + bad)
+    assert carfolder.export_default(source, car) == car.model_path
+
+
+def test_staged_export(tmp_path, monkeypatch):
+  path = tmp_path / 'car.kn5'
+  with carfolder.staged_export(_model(), path) as backup:
+    assert backup is None
+  for old in (b'first', b'second'):
+    path.write_bytes(old)
+    with carfolder.staged_export(_model(), path) as backup:
+      assert path.read_bytes() == old
+      assert os.path.isfile(backup)
+    assert kn5.read(path).root.name == 'root'
+  assert {p.read_bytes() for p in tmp_path.glob('*.bak')} == {b'first', b'second'}
+
+  def fail(src, dst):
+    dst.write(b'partial')
+    raise OSError('disk full')
+
+  monkeypatch.setattr(carfolder.shutil, 'copyfileobj', fail)
+  path.write_bytes(b'original')
+  with pytest.raises(OSError, match='disk full'):
+    with carfolder.staged_export(_model(), path):
+      pytest.fail('must stop before repairs')
+  assert path.read_bytes() == b'original'
+  assert len(list(tmp_path.glob('*.bak'))) == 2
+  assert not list(tmp_path.glob('*.tmp'))

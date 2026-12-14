@@ -1062,9 +1062,7 @@ class Editor(QtWidgets.QMainWindow):
         QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
       if r != QtWidgets.QMessageBox.Yes:
         return
-    default = self.export_path or os.path.splitext(self.source)[0] + '.kn5'
-    if self.source_kind == 'kn5' and default == self.source:
-      default = os.path.splitext(self.source)[0] + '_edited.kn5'
+    default = carfolder.export_default(self.source, self.car, self.export_path)
     path, _ = QtWidgets.QFileDialog.getSaveFileName(
       self, 'Export KN5', default, 'KN5 models (*.kn5)')
     if not path:
@@ -1072,8 +1070,10 @@ class Editor(QtWidgets.QMainWindow):
     try:
       fixes = self._prepare_car_output()
       report = [('info', text) for text in fixes]
-      report.extend(self._repair_data(path))
-      kn5.write(self.model, path)
+      with carfolder.staged_export(self.model, path) as backup:
+        if backup:
+          report.append(('info', f'KN5 backup: {backup}'))
+        report.extend(self._repair_data(path))
     except carbase.BaseError as exc:
       QtWidgets.QMessageBox.warning(self, 'Export KN5', str(exc))
       return False
