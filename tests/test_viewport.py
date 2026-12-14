@@ -94,6 +94,70 @@ def test_viewport_material(tmp_path):
     assert view.selected == {0}
     QTest.mouseClick(view, Qt.LeftButton, pos=QtCore.QPoint(3, 3))
     assert not view.selected and not editor.pick_bar.isVisible()
+
+    # A live edit affects the framebuffer before committing any KN5 changes.
+    mat = model.materials[0]
+    mat.set_prop('ksAmbient', 0.1)
+    mat.set_prop('ksDiffuse', 0)
+    mat.set_prop('ksSpecular', 0)
+    editor._open_material(0)
+    editor._refresh_timer.stop()
+    editor._rebuild_view()
+    view.yaw = view.pitch = 0
+    view.shadows = False
+    assert not view.selected
+    table = editor.mat_panel.props
+    def pixel():
+      image = view.grabFramebuffer()
+      return image.pixelColor(image.rect().center())
+
+    def type_value(row, col, text):
+      item = table.item(row, col)
+      table.setCurrentItem(item)
+      table.editItem(item)
+      app.processEvents()
+      line = table.viewport().findChild(QtWidgets.QLineEdit)
+      line.selectAll()
+      QTest.keyClicks(line, text)
+      return line
+
+    original = pixel()
+    scene = view.scene
+    line = type_value(0, 1, '4')
+    assert pixel().red() > original.red()
+    assert mat.prop('ksAmbient').a == 0.1
+    QTest.keyClick(line, Qt.Key_Escape)
+    QTest.qWait(20)
+    assert pixel() == original
+    line = type_value(0, 1, '1,5')
+    QTest.keyClick(line, Qt.Key_Return)
+    QTest.qWait(20)
+    assert mat.prop('ksAmbient').a == 1.5
+    assert pixel().red() > original.red()
+    assert view.scene is scene
+
+    mat.set_prop('ksEmissive', 0)
+    editor._open_material(0)
+    line = type_value(3, 2, '0, 0, 8')
+    assert pixel().blue() > pixel().red()
+    QTest.keyClick(line, Qt.Key_Escape)
+    QTest.qWait(20)
+    assert mat.prop('ksEmissive').c == (0, 0, 0)
+
+    from PIL import Image
+    skin = tmp_path / 'skin'
+    skin.mkdir()
+    mat.set_texture('txDiffuse', 'paint.png')
+    view.use_textures = True
+    Image.new('RGB', (4, 4), 'red').save(skin / 'paint.png')
+    editor.skin_box.addItem('test', str(skin))
+    editor.skin_box.setCurrentIndex(editor.skin_box.count() - 1)
+    scene = view.scene
+    assert pixel().red() > pixel().blue()
+    Image.new('RGB', (8, 8), 'blue').save(skin / 'paint.png')
+    QTest.qWait(550)
+    assert pixel().blue() > pixel().red()
+    assert view.scene is scene
   finally:
     editor.hide()
     editor.deleteLater()

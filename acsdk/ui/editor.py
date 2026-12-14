@@ -192,6 +192,8 @@ class Editor(QtWidgets.QMainWindow):
     self._data_pending = None
     self._poll_timer = QtCore.QTimer(self, interval=400)
     self._poll_timer.timeout.connect(self._poll_data)
+    self._poll_timer.timeout.connect(self._poll_skin)
+    self._skin_snapshot = None
     self._poll_timer.start()
     g = self.settings.value('geometry')
     if g is not None:
@@ -304,7 +306,7 @@ class Editor(QtWidgets.QMainWindow):
     self.skin_box.setMinimumContentsLength(16)
     self.skin_box.setToolTip('Textures from skins/<name> replace the model\'s '
                              'textures of the same name, as in the game')
-    self.skin_box.currentIndexChanged.connect(lambda *_: self._rebuild_view())
+    self.skin_box.currentIndexChanged.connect(lambda *_: self._refresh_textures())
     tb.addWidget(self.skin_box)
 
   def _fill_skins(self):
@@ -434,6 +436,7 @@ class Editor(QtWidgets.QMainWindow):
     self.pick_bar.hide()
     self.node_panel.edit_material.connect(self._open_material)
     self.mat_panel.changed.connect(self._material_changed)
+    self.mat_panel.preview.connect(self.view.preview_material)
     self.props = QtWidgets.QStackedWidget()
     self.props_empty = QtWidgets.QLabel('Select something in the scene, '
                                         'materials or textures.')
@@ -1210,9 +1213,8 @@ class Editor(QtWidgets.QMainWindow):
     self.pick_bar.hide()
     self.mat_panel.show_material(self.model.materials[i], self.model)
     self.props.setCurrentWidget(self.mat_panel)
-    self.view.set_selected({
-      self._mesh_index[id(n)] for n, _w, _p in self.model.meshes()
-      if n.material == i and id(n) in self._mesh_index})
+    # Show the actual surface colour while editing the material.
+    self.view.set_selected(set())
 
   def _open_material(self, idx):
     if 0 <= idx < len(self.model.materials):
@@ -1237,10 +1239,12 @@ class Editor(QtWidgets.QMainWindow):
           item = self._node_items.get(id(n))
           if item:
             item.setText(1, m.name)
+    if kind in ('textures', 'shader'):
+      self._refresh_textures()
     if kind in ('render', 'shader'):
-      self._refresh_timer.start()
-    else:
       self.view.materials_changed()
+    else:
+      self.view.update()
     self._set_dirty(True)
     self._issues_timer.start()
 
@@ -1334,7 +1338,7 @@ class Editor(QtWidgets.QMainWindow):
     if files:
       self._fill_textures(select=last)
       self._set_dirty(True)
-      self._refresh_timer.start()
+      self._refresh_textures()
       self._issues_timer.start()
 
   def _replace_texture(self):
@@ -1350,7 +1354,7 @@ class Editor(QtWidgets.QMainWindow):
         t.data = fp.read()
       self._fill_textures(select=t)
       self._set_dirty(True)
-      self._refresh_timer.start()
+      self._refresh_textures()
 
   def _export_texture(self):
     it = self.tex_list.currentItem()
@@ -1380,10 +1384,39 @@ class Editor(QtWidgets.QMainWindow):
     self._fill_textures()
     self.props.setCurrentWidget(self.props_empty)
     self._set_dirty(True)
-    self._refresh_timer.start()
+    self._refresh_textures()
     self._issues_timer.start()
 
   # Viewport ----------------------------------------------------------------
+  def _snapshot_skin(self):
+    folder = self.skin_box.currentData()
+    if not folder:
+      return None
+    try:
+      snapshot = {}
+      with os.scandir(folder) as entries:
+        for entry in entries:
+          if entry.is_file():
+            st = entry.stat()
+            snapshot[entry.name] = (st.st_mtime_ns, st.st_size)
+      return snapshot
+    except OSError:
+      return None
+
+  def _poll_skin(self):
+    if self.model is None or not self.view.scene:
+      return
+    snapshot = self._snapshot_skin()
+    if snapshot != self._skin_snapshot:
+      self._refresh_textures()
+
+  def _refresh_textures(self):
+    if self.view.scene is None:
+      return
+    self._skin_snapshot = self._snapshot_skin()
+    viewer.decode_textures(self.view.scene, self.model, self.skin_box.currentData())
+    self.view.set_textures(self.view.scene.decoded)
+
   def _snapshot_data(self):
     """{file name: (mtime_ns, size)} of the car's data files."""
     if self.car is None:
@@ -1457,6 +1490,7 @@ class Editor(QtWidgets.QMainWindow):
       return
     self._mesh_index = {id(n): i for i, n in enumerate(scene.mesh_nodes)}
     selected = self.view.selected
+    self._skin_snapshot = self._snapshot_skin()
     self.view.set_scene(scene, keep_camera=keep_camera)
     self.view.set_selected(selected)
     s = scene.stats

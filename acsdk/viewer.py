@@ -28,7 +28,7 @@ from . import kn5
 MAX_TEXTURE_SIZE = 2048
 SHADOW_SIZE = 2048
 MISSING = '__missing__'
-PREVIEW_SAMPLERS = ('txDiffuse', 'txNormal', 'txMaps')
+PREVIEW_SAMPLERS = ('txDiffuse', 'txNormal', 'txMaps', 'txDetail')
 
 
 def decode_texture(data: bytes):
@@ -92,8 +92,17 @@ def _decode_file_cached(path):
     return None
   key = ('file', path, st.st_mtime_ns, st.st_size)
   if key not in _TEX_CACHE:
-    with open(path, 'rb') as fp:
-      _TEX_CACHE[key] = decode_texture(fp.read())
+    try:
+      with open(path, 'rb') as fp:
+        decoded = decode_texture(fp.read())
+    except OSError:
+      return None
+    if decoded is None:
+      return None
+    for old in list(_TEX_CACHE):
+      if old[:2] == ('file', path):
+        del _TEX_CACHE[old]
+    _TEX_CACHE[key] = decoded
   return _TEX_CACHE[key]
 
 
@@ -191,9 +200,12 @@ def build_from_model(model, mesh_offsets=None, ghosts=None,
 def _skin_files(skin_dir):
   import os
   out = {}
-  if skin_dir and os.path.isdir(skin_dir):
-    for f in os.listdir(skin_dir):
-      out[f.lower()] = os.path.join(skin_dir, f)
+  if skin_dir:
+    try:
+      for f in os.listdir(skin_dir):
+        out[f.lower()] = os.path.join(skin_dir, f)
+    except OSError:
+      pass
   return out
 
 
@@ -294,6 +306,9 @@ uniform sampler2D uDiffuse;
 uniform sampler2D uNormalMap;
 uniform sampler2D uMaps;
 uniform sampler2DShadow uShadow;
+uniform sampler2D uDetail;
+uniform bool uUseDetail;
+uniform float uDetailScale, uSunSpec, uSunExp, uCutoff;
 uniform bool uHasDiffuse, uHasNormal, uHasMaps;
 uniform bool uAlphaTest, uBlend, uHighlight, uShadows, uGround, uLit;
 uniform vec3 uBaseColor;
@@ -331,7 +346,8 @@ void main() {
     return;
   }
   vec4 base = uHasDiffuse ? texture(uDiffuse, vUv) : vec4(uBaseColor, 1.0);
-  if (uAlphaTest && base.a < 0.5) discard;
+  if (uAlphaTest && base.a < uCutoff) discard;
+  if (uUseDetail) base.rgb *= texture(uDetail, vUv * uDetailScale).rgb * 2.0;
   vec3 albedo = pow(base.rgb, vec3(2.2));
   vec3 n = normalize(vNormal);
   vec3 v = normalize(uEye - vPos);
@@ -370,6 +386,7 @@ void main() {
   vec3 col = albedo * (ambCol * uKsAmbient + sunCol * uKsDiffuse * ndl * sh);
   float ex = max(uKsSpecularExp * (uHasMaps ? max(maps.g, 0.05) : 1.0), 1.0);
   col += sunCol * uKsSpecular * maps.r * pow(max(dot(n, h), 0.0), ex) * sh * ndl;
+  col += sunCol * uSunSpec * maps.r * pow(max(dot(n, h), 0.0), max(uSunExp, 1.0)) * sh * ndl;
   float f = 0.0;
   if (uReflective) {
     float ndv = max(dot(n, v), 0.0);
@@ -496,6 +513,8 @@ class ModelView(QOpenGLWidget):
     self._pending_textures = None
     self._gl_batches = []
     self._gl_textures = {}
+    self._uploaded = {}
+    self._preview_source = self._preview = None
     self._ground = None
     self._shadow_fbo = None
     self._shadow_tex = None
@@ -522,6 +541,7 @@ class ModelView(QOpenGLWidget):
   # Public API
   def set_scene(self, scene, keep_camera=False):
     self._pending_scene = scene
+    self._pending_textures = scene.decoded
     self.scene = scene
     self.visible = list(scene.mesh_default_visible)
     self.selected = {i for i in self.selected if i < len(self.visible)}
@@ -549,6 +569,10 @@ class ModelView(QOpenGLWidget):
     self.visible = list(values)
     self._shadow_dirty = True
     self._rebuild_ranges()
+    self.update()
+
+  def preview_material(self, source, preview):
+    self._preview_source, self._preview = source, preview
     self.update()
 
   def materials_changed(self):
@@ -653,11 +677,13 @@ class ModelView(QOpenGLWidget):
     self._shadow_dirty = True
 
   def _upload_textures(self, GL, decoded):
-    if self._gl_textures:
-      GL.glDeleteTextures(list(self._gl_textures.values()))
-    self._gl_textures = {}
+    # Keep unchanged textures resident when a single sampler or skin file changes.
+    stale = [k for k in self._gl_textures if decoded.get(k) is not self._uploaded.get(k)]
+    if stale:
+      GL.glDeleteTextures([self._gl_textures.pop(k) for k in stale])
+    self._uploaded = decoded
     for name, res in decoded.items():
-      if not res:
+      if not res or name in self._gl_textures:
         continue
       w, h, rgba = res
       tex = GL.glGenTextures(1)
@@ -781,7 +807,6 @@ class ModelView(QOpenGLWidget):
     if self._pending_scene is not None:
       self._upload_scene(GL, self._pending_scene)
       self._pending_scene = None
-      self._pending_textures = self._pending_textures or self.scene.decoded
     if self._pending_textures is not None:
       self._upload_textures(GL, self._pending_textures)
       self._pending_textures = None
@@ -826,6 +851,7 @@ class ModelView(QOpenGLWidget):
     GL.glUniform1i(loc('uNormalMap'), 1)
     GL.glUniform1i(loc('uMaps'), 2)
     GL.glUniform1i(loc('uShadow'), 3)
+    GL.glUniform1i(loc('uDetail'), 4)
     GL.glUniform1i(loc('uLit'), int(self.lit))
     use_shadow = self.shadows and self.lit and self._shadow_tex is not None
     GL.glUniform1i(loc('uShadows'), int(use_shadow))
@@ -903,6 +929,15 @@ class ModelView(QOpenGLWidget):
                                           and normal in self._gl_textures))
     GL.glUniform1i(loc('uHasMaps'), int(self._bind(GL, 2, maps)
                                         and maps in self._gl_textures))
+    detail = tex_name('txDetail') if self.use_textures else None
+    enabled = detail in self._gl_textures and _prop(m, 'useDetail', 0) > 0.5
+    if enabled:
+      self._bind(GL, 4, detail)
+    GL.glUniform1i(loc('uUseDetail'), int(enabled))
+    GL.glUniform1f(loc('uDetailScale'), _prop(m, 'detailUVMultiplier', 1))
+    GL.glUniform1f(loc('uSunSpec'), _prop(m, 'sunSpecular', 0))
+    GL.glUniform1f(loc('uSunExp'), _prop(m, 'sunSpecularEXP', 400))
+    GL.glUniform1f(loc('uCutoff'), _prop(m, 'ksAlphaRef', 0.5))
     GL.glUniform3f(loc('uBaseColor'), 0.72, 0.72, 0.74)
     blend = m is not None and m.blend == kn5.BLEND_ALPHA
     atest = m is not None and (m.alpha_tested or
@@ -926,7 +961,8 @@ class ModelView(QOpenGLWidget):
   def _draw(self, GL, loc, g):
     if not g.draw_ranges:
       return
-    self._set_material(GL, loc, g.src.material)
+    mat = g.src.material
+    self._set_material(GL, loc, self._preview if mat is self._preview_source else mat)
     GL.glBindVertexArray(g.vao)
     for off, cnt, sel in g.draw_ranges:
       GL.glUniform1i(loc('uHighlight'), 1 if sel else 0)
@@ -970,7 +1006,7 @@ class ModelView(QOpenGLWidget):
         cutoff = 0.0
         if mat and self.use_textures and self._bind(GL, 0, mat.texture('txDiffuse')):
           if mat.alpha_tested or mat.blend == kn5.BLEND_ALPHA_TO_COVERAGE:
-            cutoff = 0.5
+            cutoff = _prop(mat, 'ksAlphaRef', 0.5)
           elif mat.blend == kn5.BLEND_ALPHA and not mat.prop('fresnelMaxLevel'):
             cutoff = 0.001
         GL.glUniform1f(loc('uCutoff'), cutoff)

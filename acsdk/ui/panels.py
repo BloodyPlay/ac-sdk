@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
@@ -185,11 +187,44 @@ class NodePanel(QtWidgets.QWidget):
     self.changed.emit('material')
 
 
+def _property_value(column, text):
+  """Return a finite KN5 scalar or colour. Ignore incomplete edits."""
+  try:
+    if column == 1:
+      values = [float(text.replace(',', '.'))]
+    else:
+      values = [float(x) for x in text.replace(';', ',').split(',')]
+      if len(values) != 3:
+        return None
+    if all(abs(x) <= float(np.finfo(np.float32).max) for x in values):
+      return values[0] if column == 1 else tuple(values)
+  except ValueError:
+    pass
+  return None
+
+
+class PropertyDelegate(QtWidgets.QStyledItemDelegate):
+  """Preview a temporary property without committing partial input."""
+  preview = QtCore.Signal(int, int, str)
+  finished = QtCore.Signal()
+
+  def createEditor(self, parent, option, index):
+    editor = QtWidgets.QLineEdit(parent)
+    row, col = index.row(), index.column()
+    editor.textEdited.connect(lambda text: self.preview.emit(row, col, text))
+    return editor
+
+  def destroyEditor(self, editor, index):
+    self.finished.emit()
+    super().destroyEditor(editor, index)
+
+
 class MaterialPanel(QtWidgets.QWidget):
   """Edits a kn5.Material. Emits `changed(kind)`: 'name', 'shader',
   'render' (blend/alpha/textures) or 'values'."""
 
   changed = QtCore.Signal(str)
+  preview = QtCore.Signal(object, object)
 
   def __init__(self):
     super().__init__()
@@ -260,6 +295,10 @@ class MaterialPanel(QtWidgets.QWidget):
       0, QtWidgets.QHeaderView.Stretch)
     self.props.verticalHeader().hide()
     self.props.setMinimumHeight(200)
+    delegate = PropertyDelegate(self.props)
+    delegate.preview.connect(self._preview_property)
+    delegate.finished.connect(lambda: self.preview.emit(None, None))
+    self.props.setItemDelegate(delegate)
     self.props.itemChanged.connect(self._prop_edited)
     pl.addWidget(self.props)
     row = QtWidgets.QHBoxLayout()
@@ -378,13 +417,13 @@ class MaterialPanel(QtWidgets.QWidget):
     if self._loading:
       return
     s.name = text.strip()
-    self.changed.emit('render')
+    self.changed.emit('textures')
 
   def _sampler_texture(self, s, text):
     if self._loading:
       return
     s.texture = text.strip()
-    self.changed.emit('render')
+    self.changed.emit('textures')
 
   def _add_sampler(self):
     used = {s.name for s in self.material.samplers}
@@ -395,7 +434,7 @@ class MaterialPanel(QtWidgets.QWidget):
     self.material.samplers.append(
       kn5.Sampler(cands[0], len(self.material.samplers), ''))
     self.show_material(self.material, self.model)
-    self.changed.emit('render')
+    self.changed.emit('textures')
 
   def _remove_sampler(self):
     r = self.samplers.currentRow()
@@ -406,24 +445,32 @@ class MaterialPanel(QtWidgets.QWidget):
       for i, s in enumerate(self.material.samplers):
         s.slot = i
       self.show_material(self.material, self.model)
-      self.changed.emit('render')
+      self.changed.emit('textures')
 
-  def _prop_edited(self, item):
+  def _preview_property(self, row, column, text):
     if self._loading or not self.material:
       return
-    p = self.material.properties[item.row()]
-    try:
-      if item.column() == 1:
-        p.a = float(item.text().replace(',', '.'))
-      elif item.column() == 2:
-        vals = [float(x) for x in item.text().replace(';', ',').split(',')]
-        p.c = tuple((vals + [0, 0, 0])[:3])
-    except ValueError:
-      pass
-    self._loading = True
-    self._fill_props()
-    self._loading = False
-    self.changed.emit('values')
+    value = _property_value(column, text)
+    if value is None:
+      return
+    props = self.material.properties.copy()
+    prop = props[row]
+    props[row] = replace(prop, a=value) if column == 1 else replace(prop, c=value)
+    self.preview.emit(self.material, replace(self.material, properties=props))
+
+  def _prop_edited(self, item):
+    if self._loading or not self.material or item.column() == 0:
+      return
+    prop = self.material.properties[item.row()]
+    field = 'a' if item.column() == 1 else 'c'
+    value = _property_value(item.column(), item.text())
+    old = getattr(prop, field)
+    if value is None:
+      with QtCore.QSignalBlocker(self.props):
+        item.setText(f'{old:g}' if field == 'a' else ', '.join(f'{x:g}' for x in old))
+    elif value != old:
+      setattr(prop, field, value)
+      self.changed.emit('values')
 
   def _add_prop(self):
     names = sorted({n for pr in shaders.PRESETS.values()
