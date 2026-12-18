@@ -100,6 +100,7 @@ class CustomShowroom(QtCore.QObject):
   failed = QtCore.Signal(str)
   title = 'Custom Showroom'
   scene_name = 'scene.kn5'
+  pages = 1
 
   def __init__(self, view):
     super().__init__(view)
@@ -144,10 +145,10 @@ class CustomShowroom(QtCore.QObject):
     if proc or folder:
       QtCore.QThreadPool.globalInstance().start(partial(_retire, proc, folder))
     self.busy = False
-    if self.memory:
-      self.memory.close()
-      self.memory = None
     self.image = QtGui.QImage()
+    # Native QImages keep their mmap alive through their buffer reference.
+    # Dropping our reference also works if a painter is still using a frame.
+    self.memory = None
     self.display_projection = self.pending_projection = None
     self.surface.update()
 
@@ -206,7 +207,7 @@ class CustomShowroom(QtCore.QObject):
     self.folder = folder
     try:
       name = uuid.uuid4().hex
-      self.memory = mmap.mmap(-1, cm.FRAME_BYTES, tagname=name)
+      self.memory = mmap.mmap(-1, cm.FRAME_BYTES*self.pages, tagname=name)
       self.proc = subprocess.Popen(
         [exe, Path(folder.name)/self.scene_name, name], cwd=exe.parent,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -335,6 +336,12 @@ class CustomShowroom(QtCore.QObject):
   def _draw_job(self):
     return _draw
 
+  def _frame_image(self,w,h):
+    # Custom Showroom stores coverage in alpha. The desktop is opaque.
+    data = memoryview(self.memory)[:w*h*4]
+    return QtGui.QImage(data,w,h,w*4,QtGui.QImage.Format_RGBA8888).convertToFormat(
+        QtGui.QImage.Format_RGBX8888)
+
   @QtCore.Slot(object)
   def _receive(self, response):
     if not self.job or self.sender() is not self.job.signals:
@@ -344,10 +351,7 @@ class CustomShowroom(QtCore.QObject):
       self.timeout.stop()
       self.busy = False
       w, h = self.size
-      # The renderer stores coverage in alpha. The desktop surface is opaque.
-      frame = QtGui.QImage(memoryview(self.memory)[:w*h*4], w, h, w*4, QtGui.QImage.Format_RGBA8888)
-      self.image = frame.convertToFormat(QtGui.QImage.Format_RGBX8888)
-      del frame
+      self.image = self._frame_image(w,h)
       self.switching = self.sent_preset != self.preset_revision
       self.surface.update()
       v = self.view

@@ -22,6 +22,7 @@ class Change { public int id; public string name; public float a; public float[]
 class Frame {
   public Scene update;
   public int width, height, selected, lighting;
+  public int msaaMode, page;
   public float fov, exposure;
   public float reflections=1, fill=1, softness=1;
   public float bloom;
@@ -54,6 +55,87 @@ class Scene {
   public string studio, fallback;
 }
 
+// A local-space triangle BVH is shared by every pose of a mesh. Only the
+// ray moves on animation. Never reorder the index buffer used for rendering.
+sealed class PickTree {
+  struct Node {
+    public BoundingBox box;
+    public int start,count,left,right;
+  }
+  readonly List<Node> nodes=new List<Node>();
+  readonly int[] order;
+
+  public PickTree(Mesh mesh) {
+    order=new int[mesh.indices/3];
+    var centers=new Vector3[order.Length];
+    for(int i=0;i<order.Length;i++) {
+      order[i]=i;
+      centers[i]=(mesh.positions[mesh.faces[3*i]]+mesh.positions[mesh.faces[3*i+1]]+
+                  mesh.positions[mesh.faces[3*i+2]])/3f;
+    }
+    Build(mesh,centers,0,order.Length,0);
+  }
+  static float Axis(Vector3 v,int axis) { return axis==0?v.X:axis==1?v.Y:v.Z; }
+  int Build(Mesh mesh,Vector3[] centers,int start,int end,int depth) {
+    int index=nodes.Count;
+    nodes.Add(new Node());
+    Vector3 lo=new Vector3(float.MaxValue),hi=new Vector3(float.MinValue);
+    Vector3 minCenter=lo,maxCenter=hi;
+    for(int i=start;i<end;i++) {
+      int tri=order[i];
+      minCenter=Vector3.Minimize(minCenter,centers[tri]);
+      maxCenter=Vector3.Maximize(maxCenter,centers[tri]);
+      for(int j=0;j<3;j++) {
+        Vector3 p=mesh.positions[mesh.faces[tri*3+j]];
+        lo=Vector3.Minimize(lo,p);
+        hi=Vector3.Maximize(hi,p);
+      }
+    }
+    var node=new Node{box=new BoundingBox(lo,hi),start=start,count=end-start};
+    if(end-start>16 && depth<28) {
+      Vector3 span=maxCenter-minCenter;
+      int axis=span.X>=span.Y && span.X>=span.Z ? 0 : span.Y>=span.Z ? 1 : 2;
+      float pivot=Axis(minCenter+maxCenter,axis)*.5f;
+      int mid=start;
+      for(int i=start;i<end;i++) if(Axis(centers[order[i]],axis)<pivot) {
+        int old=order[mid]; order[mid++]=order[i]; order[i]=old;
+      }
+      if(mid>start && mid<end) {
+        node.count=0;
+        node.left=Build(mesh,centers,start,mid,depth+1);
+        node.right=Build(mesh,centers,mid,end,depth+1);
+      }
+    }
+    nodes[index]=node;
+    return index;
+  }
+  public void Intersect(int index,Mesh mesh,Ray ray,bool cull,bool mirrored,ref float nearest,ref int tested) {
+    var node=nodes[index];
+    float distance;
+    if(!Ray.Intersects(ray,node.box,out distance))return;
+    if(node.count==0) {
+      Intersect(node.left,mesh,ray,cull,mirrored,ref nearest,ref tested);
+      Intersect(node.right,mesh,ray,cull,mirrored,ref nearest,ref tested);
+    } else {
+      for(int i=node.start;i<node.start+node.count;i++)
+        Test(mesh,order[i]*3,ray,cull,mirrored,ref nearest,ref tested);
+    }
+  }
+  public static void Test(Mesh mesh,int i,Ray ray,bool cull,bool mirrored,ref float nearest,ref int tested) {
+    tested++;
+    var a=mesh.positions[mesh.faces[i]];
+    var b=mesh.positions[mesh.faces[i+1]];
+    var c=mesh.positions[mesh.faces[i+2]];
+    float dist;
+    if(!Ray.Intersects(ray,a,b,c,out dist) || !(dist>0 && dist<nearest))return;
+    if(cull) {
+      float facing=Vector3.Dot(ray.Direction,Vector3.Cross(b-a,c-a));
+      if(mirrored ? facing<=0 : facing>=0)return;
+    }
+    nearest=dist;
+  }
+}
+
 class Mesh {
   public string name;
   public int vertices, indices, mat;
@@ -63,6 +145,7 @@ class Mesh {
   public Buffer vb, ib;
   public Matrix rest, transform;
   public Vector3[] positions;
+  public PickTree pickTree;
   public ushort[] faces;
   public BoundingBox box;
   public Vector3 center;
@@ -193,7 +276,7 @@ sealed class NativeHost : IDisposable {
   DepthStencilView depth;
   RenderTargetView hdrTarget,target;
   ShaderResourceView hdrView;
-  int width,height,msaa,lastLighting=-1;
+  int width,height,msaa,msaaMode,lastLighting=-1;
   float lastReflections=-1;
   Vector3 lo=new Vector3(float.MaxValue),hi=new Vector3(float.MinValue);
   Vector3 eye,forward,right,up;
@@ -207,7 +290,46 @@ sealed class NativeHost : IDisposable {
   float lastYaw,lastGain;
   readonly float[] objectData=new float[16];
   bool dirty=true, shadowEnabled;
-  string hlsl;
+  string hlsl,shaderCache,shaderKey;
+  int cacheMisses;
+
+  static string Hash(byte[] data) {
+    using(var sha=System.Security.Cryptography.SHA256.Create())
+      return BitConverter.ToString(sha.ComputeHash(data)).Replace("-","");
+  }
+  // Cache only editor-generated DXBC. A new source or profile cannot
+  // accidentally reuse an earlier shader. The last 64 bytes check torn files.
+  static ShaderBytecode CachedCode(string path) {
+    if(!File.Exists(path))return null;
+    try {
+      byte[] raw=File.ReadAllBytes(path);
+      if(raw.Length<96 || Encoding.ASCII.GetString(raw,0,4)!="DXBC")return null;
+      string digest=Encoding.ASCII.GetString(raw,raw.Length-64,64);
+      Array.Resize(ref raw,raw.Length-64);
+      if(Hash(raw)!=digest)return null;
+      using(var stream=new DataStream(raw,true,false))return new ShaderBytecode(stream);
+    } catch(IOException) { return null; }
+      catch(UnauthorizedAccessException) { return null; }
+  }
+  void SaveCode(string path,ShaderBytecode code) {
+    string tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+    try {
+      Directory.CreateDirectory(shaderCache);
+      var data=code.Data;
+      var raw=new byte[checked((int)data.Length)];
+      Marshal.Copy(data.DataPointer,raw,0,raw.Length);
+      using(var file=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write)) {
+        file.Write(raw,0,raw.Length);
+        file.Write(Encoding.ASCII.GetBytes(Hash(raw)),0,64);
+      }
+      if(File.Exists(path))File.Replace(tmp,path,null);
+      else File.Move(tmp,path);
+    } catch(IOException) { }
+      catch(UnauthorizedAccessException) { }
+    finally {
+      try { File.Delete(tmp); } catch(IOException) { } catch(UnauthorizedAccessException) { }
+    }
+  }
 
   T Keep<T>(T value) where T:IDisposable { resources.Add(value); return value; }
   T Target<T>(T value) where T:IDisposable { targets.Add(value); return value; }
@@ -249,6 +371,10 @@ sealed class NativeHost : IDisposable {
   static extern int D3DCompile(byte[] source,UIntPtr size,string name,IntPtr defines,IntPtr include,
     string entry,string profile,uint flags,uint flags2,out IntPtr blob,out IntPtr error);
   ShaderBytecode Compile(string entry,string profile) {
+    var path=Path.Combine(shaderCache,shaderKey+"-"+entry+"-"+profile+".dxbc");
+    var cached=CachedCode(path);
+    if(cached!=null)return cached;
+    ++cacheMisses;
     byte[] bytes=Encoding.UTF8.GetBytes(hlsl);
     IntPtr result,error;
     int hr=D3DCompile(bytes,(UIntPtr)bytes.Length,"Studio.hlsl",IntPtr.Zero,IntPtr.Zero,
@@ -258,7 +384,9 @@ sealed class NativeHost : IDisposable {
       using(var msg=ShaderBytecode.FromPointer(error)) why=Marshal.PtrToStringAnsi(msg.Data.DataPointer);
     }
     if(hr<0) throw new InvalidDataException(why);
-    return ShaderBytecode.FromPointer(result);
+    var code=ShaderBytecode.FromPointer(result);
+    SaveCode(path,code);
+    return code;
   }
   PixelShader Pixel(string name) {
     using(var code=Compile(name,"ps_5_0")) return Keep(new PixelShader(device,code));
@@ -366,6 +494,7 @@ sealed class NativeHost : IDisposable {
           m.positions[j]=new Vector3(BitConverter.ToSingle(vertices,o),BitConverter.ToSingle(vertices,o+4),BitConverter.ToSingle(vertices,o+8));
         }
         m.box=BoundingBox.FromPoints(m.positions);
+        if(m.indices>=288)m.pickTree=new PickTree(m);
         m.center=(m.box.Minimum+m.box.Maximum)*.5f;
         objects.Add(m);
       }
@@ -487,6 +616,9 @@ sealed class NativeHost : IDisposable {
     scene=JsonConvert.DeserializeObject<Scene>(File.ReadAllText(file));
     ctx=device.ImmediateContext;
     hlsl=File.ReadAllText(scene.studio);
+    shaderKey=Hash(Encoding.UTF8.GetBytes("D3DCompile47-v1-"+hlsl));
+    shaderCache=Environment.GetEnvironmentVariable("ACSDK_SHADER_CACHE") ??
+      Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"AC SDK","Shaders");
     fullscreen=Vertex("FullVS");
     shadowVS=Vertex("ShadowVS"); selectVS=Vertex("SelectVS");
     using(var code=Compile("ShadowVS","vs_5_0"))
@@ -568,8 +700,9 @@ sealed class NativeHost : IDisposable {
     Bind(cam,0); Bind(world,1); Bind(light,2); Bind(shadows,3);
   }
 
-  void Resize(int w,int h) {
-    if(width==w && height==h) return;
+  void Resize(int w,int h,int mode) {
+    if(width==w && height==h && msaaMode==mode) return;
+    msaaMode=mode;
     if(w<1 || h<1 || (long)w*h*4>output.Capacity) throw new InvalidDataException("Invalid frame dimensions");
     ctx.OutputMerger.SetTargets(new RenderTargetView[0]);
     ctx.PixelShader.SetShaderResource(null,0);
@@ -578,7 +711,8 @@ sealed class NativeHost : IDisposable {
     Array.Clear(glowViews,0,glowViews.Length);
     width=w; height=h;
     var format=Format.R16G16B16A16_Float;
-    msaa=w*h<=5000000 && device.CheckMultisampleQualityLevels(format,4)>0 &&
+    bool multisample=mode==4 || (mode==0 && w*h<=5000000);
+    msaa=multisample && device.CheckMultisampleQualityLevels(format,4)>0 &&
       device.CheckMultisampleQualityLevels(Format.D32_Float,4)>0 ? 4 : 1;
     hdr=Target(new Texture2D(device,Description(w,h,format,BindFlags.RenderTarget|BindFlags.ShaderResource,msaa)));
     hdrTarget=Target(new RenderTargetView(device,hdr));
@@ -1121,7 +1255,9 @@ sealed class NativeHost : IDisposable {
     if(lamp)foreach(var b in mat.blocks) if(b.emissive>=0) Upload(b.buffer,b.data);
   }
 
+  int pickTriangles;
   float[] Pick(Frame f,out int hit) {
+    pickTriangles=0;
     hit=-1;
     if(f.pick==null) return null;
     float h=(float)Math.Tan(f.fov*.5);
@@ -1134,23 +1270,18 @@ sealed class NativeHost : IDisposable {
       float dist;
       if(!Ray.Intersects(ray,m.box,out dist))continue;
       bool mirrored=m.transform.Determinant()<0;
-      for(int i=0;i+2<m.indices;i+=3) {
-        var a=m.positions[m.faces[i]]; var b=m.positions[m.faces[i+1]]; var c=m.positions[m.faces[i+2]];
-        if(!Ray.Intersects(ray,a,b,c,out dist) || !(dist>0 && dist<nearest))continue;
-        // Match projected winding even for a negative scale in the hierarchy.
-        if(f.cull) {
-          float facing=Vector3.Dot(ray.Direction,Vector3.Cross(b-a,c-a));
-          if(mirrored ? facing<=0 : facing>=0)continue;
-        }
-        nearest=dist; hit=m.index;
-      }
+      float old=nearest;
+      if(m.pickTree!=null)m.pickTree.Intersect(0,m,ray,f.cull,mirrored,ref nearest,ref pickTriangles);
+      else for(int i=0;i+2<m.indices;i+=3)
+        PickTree.Test(m,i,ray,f.cull,mirrored,ref nearest,ref pickTriangles);
+      if(nearest<old)hit=m.index;
     }
     if(hit<0) return null;
     var pt=eye+nearest*d;
     return new[]{pt.X,pt.Y,pt.Z};
   }
   public object Draw(Frame f) {
-    Resize(f.width,f.height);
+    Resize(f.width,f.height,f.msaaMode);
     Apply(f);
     f.hdriYaw%=360;
     string hdriRequest=f.hdri,hdriError=null;
@@ -1226,25 +1357,30 @@ sealed class NativeHost : IDisposable {
     ctx.PixelShader.SetShaderResource(null,1);
     ctx.PixelShader.SetShaderResource(null,0);
     ctx.OutputMerger.SetTargets(new RenderTargetView[0]);
-    Copy();
+    Copy(f.page);
     int hit;
     float[] point=Pick(f,out hit);
     var active=scene.materials.Where(m=>m.program!=null).Select(m=>m.shader).Distinct().ToArray();
-    return new {hit,point,hdriRequest,hdriError,samples=1,limit=1,shaders=active.Select(Path.GetFileName).ToArray(),
+    return new {hit,point,cacheMisses,pickTriangles,hdriRequest,hdriError,samples=1,limit=1,shaders=active.Select(Path.GetFileName).ToArray(),
       csp=active.Count(k=>programs[k].csp),skipped=scene.skipped,adjustments=scene.adjustments,
       failedTextures=badTextures,ignored=scene.ignored,msaa,
       cspMaterials=scene.materials.Where(m=>m.locked.Length>0).Select(m=>m.source).Distinct().ToArray()};
   }
-  unsafe void Copy() {
+  unsafe void Copy(int page) {
+    // A one-page mapping remains valid for standalone render clients.
+    long offset=page==1 ? output.Capacity/2 : 0;
+    if(offset+(long)width*height*4>output.Capacity) throw new InvalidDataException("Invalid frame page");
     ctx.CopyResource(pixels,staging);
     var box=ctx.MapSubresource(staging,0,MapMode.Read,MapFlags.None);
     try {
       byte* dst=null;
       output.SafeMemoryMappedViewHandle.AcquirePointer(ref dst);
       try {
+        dst+=offset;
         byte* src=(byte*)box.Data.DataPointer;
         int stride=4*width;
-        for(int i=0;i<height;++i)System.Buffer.MemoryCopy(src+i*box.RowPitch,dst+i*stride,stride,stride);
+        if(box.RowPitch==stride)System.Buffer.MemoryCopy(src,dst,stride*height,stride*height);
+        else for(int i=0;i<height;++i)System.Buffer.MemoryCopy(src+i*box.RowPitch,dst+i*stride,stride,stride);
       } finally {output.SafeMemoryMappedViewHandle.ReleasePointer();}
     } finally {ctx.UnmapSubresource(staging,0);}
   }

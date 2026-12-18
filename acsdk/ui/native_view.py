@@ -5,6 +5,7 @@ import copy
 import json
 import math
 import numpy as np
+from PySide6 import QtGui
 
 from .cm_view import CustomShowroom, _draw
 from .. import ac_native, csp_rules, custom_showroom as cm
@@ -62,11 +63,26 @@ def _update(snapshot, root, nodes, textures, skins, inputs, reload_from, geometr
 class NativeView(CustomShowroom):
   title = 'AC Native'
   scene_name = 'scene.json'
+  pages = 2
 
   def __init__(self, editor):
     super().__init__(editor.view)
     self.editor = editor
     self.diagnostics = {}
+    self.page = 0
+
+  def _send(self,req,uploads=()):
+    # Exactly one request is outstanding. Keep the displayed frame intact
+    # until the host has finished writing the other half of the mapping.
+    req['page'] = 1-self.page
+    super()._send(req,uploads)
+
+  def _frame_image(self,w,h):
+    self.page = 1-self.page
+    offset = self.page*cm.FRAME_BYTES
+    data = memoryview(self.memory)[offset:offset+w*h*4]
+    # PostPS always writes alpha 1. No need to convert 32 MiB at 4K.
+    return QtGui.QImage(data,w,h,w*4,QtGui.QImage.Format_RGBX8888)
 
   def _prepare_scene(self):
     self.last_paint = self._finishes()
@@ -222,6 +238,9 @@ class NativeView(CustomShowroom):
     if room.studio_enabled:
       req['fixtures'] = [light.gpu() for light in room.studio_lights if light.enabled]
     req['bloom'] = room.bloom.value()/100
+    req.update(msaaMode=room.msaa_mode.currentData(),halfAO=room.half_ao.isChecked(),
+               temporalAO=room.temporal_ao.isChecked(),frustum=room.frustum.isChecked(),
+               occlusionCull=room.occlusion_cull.isChecked(),instancing=room.instancing.isChecked())
     req.update(ssao=room.ssao.value()/100,aoRadius=room.ao_radius.value()/100,
                contact=room.contact.value()/100,contactLength=room.contact_length.value()/100)
     req['beam'] = int(self.view.beam[-1]) if room.project.isChecked() else 0
@@ -261,7 +280,9 @@ class NativeView(CustomShowroom):
       lights.overlay.update()
     self.editor.showroom.hdri.reported(response)
     self.editor.showroom.config_controls(self.folder.config.controls)
-    if self.diagnostics.get('shaders') == response.get('shaders') and (
+    if self.diagnostics.get('msaa')!=response['msaa']:
+      self.editor.showroom.msaa_actual.setText(f"Active MSAA · {response['msaa']}×")
+    if self.diagnostics.get('msaa')==response['msaa'] and self.diagnostics.get('shaders') == response.get('shaders') and (
         self.diagnostics.get('failedTextures') == response.get('failedTextures') and
         self.diagnostics.get('ignored') == response.get('ignored') and
         self.diagnostics.get('skipped') == response.get('skipped') and

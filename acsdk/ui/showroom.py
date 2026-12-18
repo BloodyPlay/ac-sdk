@@ -182,6 +182,41 @@ class Showroom(W.QFrame):
     shadows.addWidget(button('Reset shadow settings',self.reset_shadows))
     shadows.addWidget(note('Uses visible surfaces. Switch off Wireframe to preview.'))
     shadows.addStretch()
+    self.quality_panel = W.QWidget()
+    self.tabs.addTab(self.quality_panel,'Quality')
+    quality = W.QVBoxLayout(self.quality_panel)
+    quality.addWidget(W.QLabel('Multisampling (MSAA)'))
+    self.msaa_mode = W.QComboBox()
+    for label,value in [('Auto · 4× up to 5 MP',0),('Off · 1×',1),('4× if supported',4)]:
+      self.msaa_mode.addItem(label,value)
+    self.msaa_mode.setCurrentIndex(max(0,self.msaa_mode.findData(
+        editor.settings.value('native_msaa',0,type=int))))
+    self.msaa_mode.currentIndexChanged.connect(self._quality_changed)
+    self.msaa_actual = note('Waiting for renderer')
+    quality.addWidget(self.msaa_mode)
+    quality.addWidget(self.msaa_actual)
+    self.quality_flags = {}
+    def flag(key,title,default,tip):
+      check = W.QCheckBox(title)
+      check.setToolTip(tip)
+      check.setChecked(editor.settings.value('native_'+key,default,type=bool))
+      check.toggled.connect(self._quality_changed)
+      self.quality_flags[key] = check,default
+      quality.addWidget(check)
+      return check
+    self.half_ao = flag('half_ao','Half-resolution SSAO',False,
+        'Reconstruct shadows from fewer samples. Useful at high resolutions.')
+    self.temporal_ao = flag('temporal_ao','Temporal SSAO',False,
+        'Reuse matching samples from the previous view to reduce noise.')
+    quality.addWidget(note('Enable shadows in the Shadows tab to see SSAO.'))
+    self.frustum = flag('frustum','Skip off-camera meshes',True,
+        'Keep off-camera shadow casters in the shadow pass.')
+    self.occlusion_cull = flag('occlusion_cull','Skip occluded meshes',False,
+        'Test hidden geometry before shading. Most useful in dense interiors.')
+    self.instancing = flag('instancing','Instance duplicate shadow casters',True,
+        'Draw identical geometry with separate transforms in the shadow pass.')
+    quality.addWidget(button('Reset quality',self.reset_quality))
+    quality.addStretch()
     self.show_native(editor.env_box.currentText()=='AC Native')
     row = W.QHBoxLayout()
     stack.addLayout(row)
@@ -210,12 +245,25 @@ class Showroom(W.QFrame):
       self.close_tools()
     self.tabs.setTabVisible(self.tabs.indexOf(self.hdri),enabled)
     self.tabs.setTabVisible(self.tabs.indexOf(self.shadow_panel),enabled)
+    self.tabs.setTabVisible(self.tabs.indexOf(self.quality_panel),enabled)
 
   def close_tools(self):
     for name in ('paint_window','lighting_window'):
       tool = getattr(self,name,None)
       if tool is not None:
         tool.close()
+
+  def _quality_changed(self):
+    prefs = self.editor.settings
+    prefs.setValue('native_msaa',self.msaa_mode.currentData())
+    for name,(check,_) in self.quality_flags.items():
+      prefs.setValue('native_'+name,check.isChecked())
+    self.view.update()
+
+  def reset_quality(self):
+    self.msaa_mode.setCurrentIndex(0)
+    for check,default in self.quality_flags.values():
+      check.setChecked(default)
 
   def reset_shadows(self):
     for slider,value in self.shadow_defaults:

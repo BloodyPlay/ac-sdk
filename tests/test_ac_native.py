@@ -109,6 +109,12 @@ def test_default_and_recovery(model, tmp_path, monkeypatch):
     assert options['cull']
     room = e.showroom
     panel = room.shadow_panel
+    assert options['msaaMode']==0 and not options['halfAO']
+    room.msaa_mode.setCurrentIndex(1)
+    room.half_ao.setChecked(True)
+    room.temporal_ao.setChecked(True)
+    bridge._options(options)
+    assert options['msaaMode']==1 and options['halfAO'] and options['temporalAO']
     assert room.tabs.isTabVisible(room.tabs.indexOf(panel))
     assert (options['ssao'],options['contact'])==(1.,1.)
     room.ssao.setValue(0)
@@ -242,10 +248,14 @@ def test_native_live_edits_keep_device_and_frame(model, tmp_path, monkeypatch):
     bridge.request()
     assert bridge.job is loading
     original = draw()
+    assert len(bridge.memory)==cm.FRAME_BYTES*2
+    assert original.pixelColor(10,10).alpha()==255
+    page=bridge.page
     proc = bridge.proc
     folder = Path(bridge.folder.name)
     rebuild({id(mesh):np.array([.7,0.,0.])})
     assert draw()!=original
+    assert bridge.page!=page
     rebuild()
     assert draw()==original and not (folder/'geometry.patch').exists()
 
@@ -428,6 +438,59 @@ def test_beams_are_front_only(model, tmp_path):
     np.testing.assert_array_equal(frame(beam=2,hidden=[0]),frame(hidden=[0]))
     np.testing.assert_array_equal(frame(beam=2,hidden=[],headlamps=[back.name]),base)
     np.testing.assert_array_equal(frame(beam=0),base)
+
+
+@d3d11
+def test_native_quality_switch_and_cache(model,tmp_path,monkeypatch):
+  cache = tmp_path/'shader-cache'
+  monkeypatch.setenv('ACSDK_SHADER_CACHE',str(cache))
+  req=dict(width=257,height=177,eye=[0,0,3],target=[0,0,0],selected=-1,
+           fov=.85,exposure=1,ssao=1,contact=1,shadows=True)
+  with _renderer(model,tmp_path) as draw:
+    first,_ = draw(req,hit=-1)
+    assert first['cacheMisses']>0
+    assert draw(dict(req,msaaMode=1),hit=-1)[0]['msaa']==1
+    assert draw(dict(req,msaaMode=4),hit=-1)[0]['msaa']==first['msaa']
+  with _renderer(model,tmp_path) as draw:
+    assert draw(req,hit=-1)[0]['cacheMisses']==0
+  next(cache.glob('*.dxbc')).write_bytes(b'broken')
+  with _renderer(model,tmp_path) as draw:
+    assert draw(req,hit=-1)[0]['cacheMisses']==1
+
+
+@d3d11
+def test_native_pick_tree_tracks_pose(model,tmp_path):
+  # Two overlapping grids in one mesh. A ray must find the closest triangle
+  # even when the hierarchy visits another leaf first.
+  grid=24
+  points=[]
+  indices=[]
+  for z in (0.,.2):
+    start=len(points)
+    for y in range(grid+1):
+      for x in range(grid+1):
+        points.append((2*x/grid-1,2*y/grid-1,z))
+        if x<grid and y<grid:
+          i=start+y*(grid+1)+x
+          indices.extend([i,i+1,i+grid+1,i+1,i+grid+2,i+grid+1])
+  mesh=model.root.children[0]
+  mesh.vertices=np.zeros(len(points),dtype=kn5.VERTEX_DTYPE)
+  mesh.vertices['pos']=points
+  mesh.vertices['normal']=[0,0,1]
+  mesh.vertices['tangent']=[1,0,0]
+  mesh.indices=np.asarray(indices,dtype='<u2')
+  req=dict(width=193,height=187,selected=-1,fov=.85,exposure=1,
+           eye=[0,0,3],target=[0,0,0],pick=[.52,.47])
+  with _renderer(model,tmp_path) as draw:
+    r,_=draw(req)
+    assert r['point'][2]==pytest.approx(.2,abs=1.e-5)
+    assert 0<r['pickTriangles']<len(indices)//6
+    m=np.eye(4)
+    m[3,2]=.4
+    moved,_=draw(dict(req,pose={0:m.ravel().tolist()}))
+    assert moved['point'][2]==pytest.approx(.6,abs=1.e-5)
+    draw(dict(req,hidden=[0]),hit=-1)
+    draw(dict(req,hidden=[],pose={},pick=[0,0]),hit=-1)
 
 
 @d3d11
