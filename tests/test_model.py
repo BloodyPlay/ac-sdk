@@ -47,3 +47,29 @@ def test_tangents(degenerate):
   tangents = convert.compute_tangents(pos, normals, uv, np.arange(3))
   np.testing.assert_allclose(np.linalg.norm(tangents, axis=1), 1, atol=1e-6)
   np.testing.assert_allclose((normals * tangents).sum(axis=1), 0, atol=1e-6)
+
+
+@pytest.mark.parametrize('version', [5, 6])
+def test_short_empty_texture_slots(model, version):
+  import struct
+  model.version = version
+  raw = kn5.write(model)
+  start = 14 if version > 5 else 10
+  end = start + 4 + 12 + len(model.textures[0].name) + len(model.textures[0].data)
+  # Four slots: empty, normal, empty, empty. No texture metadata after a hole.
+  sparse = (raw[:start] + struct.pack('<ii', 4, 0) + raw[start+4:end] +
+            bytes(8) + raw[end:])
+  parsed = kn5.read(sparse)
+  assert parsed.textures == model.textures
+  assert kn5.write(parsed) == sparse
+  parsed.textures.append(kn5.Texture('extra.dds', b'abc'))
+  assert kn5.read(kn5.write(parsed)).textures == parsed.textures
+  with pytest.raises(kn5.KN5Error):
+    kn5.read(sparse[:-1])
+
+
+def test_inactive_texture_with_payload(model):
+  model.textures[0].active = 0
+  raw = kn5.write(model)
+  assert kn5.read(raw).textures == model.textures
+  assert kn5.write(kn5.read(raw)) == raw

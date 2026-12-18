@@ -566,6 +566,7 @@ class MaterialPanel(QtWidgets.QWidget):
     self.blend = QtWidgets.QComboBox()
     for k, v in kn5.BLEND_NAMES.items():
       self.blend.addItem(v, k)
+    self.blend.setToolTip('Changing blending also updates Transparent on the meshes using this material.')
     self.blend.currentIndexChanged.connect(self._render_changed)
     self.alpha = QtWidgets.QCheckBox('Alpha tested (cut-out)')
     self.alpha.toggled.connect(self._render_changed)
@@ -580,9 +581,22 @@ class MaterialPanel(QtWidgets.QWidget):
     f.addRow('', self.alpha)
     f.addRow('Depth', self.depth)
     self.skin_overrides = set()
+    self.skin_dir = None
     self.colour = QtWidgets.QPushButton()
     self.colour.clicked.connect(self._choose_colour)
     f.addRow('Diffuse colour', self.colour)
+    self.sample = QtWidgets.QPushButton('Change diffuse color to sample')
+    self.sample.setToolTip('Create *_sdk_color.dds using the current diffuse alpha for all meshes using this material. '
+                           'Keeps the original texture and other slots.')
+    self.sample.clicked.connect(lambda: self._choose_colour(fresh=True))
+    self.edit_sample = QtWidgets.QPushButton('Edit color')
+    self.edit_sample.setToolTip('Recolour this SDK texture and keep its alpha mask. '
+                                'A shared texture is copied for this material.')
+    self.edit_sample.clicked.connect(self._choose_colour)
+    samples = QtWidgets.QHBoxLayout()
+    samples.addWidget(self.sample, 1)
+    samples.addWidget(self.edit_sample)
+    f.addRow('', samples)
     from .wheel_window import ValueRow
     self.opacity = ValueRow(0, 100, '%', decimals=0, scale=100, step=1)
     self.opacity.setToolTip('Alpha of the diffuse colour. Used by Alpha blend '
@@ -594,6 +608,7 @@ class MaterialPanel(QtWidgets.QWidget):
     self._opacity_timer.setSingleShot(True)
     self._opacity_timer.setInterval(250)
     self._opacity_timer.timeout.connect(self._commit_opacity)
+    self.opacity.slider.sliderReleased.connect(self._commit_opacity)
     self._opacity_value = None
     f.addRow('Opacity', self.opacity)
     lay.addLayout(f)
@@ -675,6 +690,7 @@ class MaterialPanel(QtWidgets.QWidget):
 
   # Display
   def show_material(self, material, model):
+    self._commit_opacity()
     self._loading = True
     self.material = material
     self.model = model
@@ -694,7 +710,8 @@ class MaterialPanel(QtWidgets.QWidget):
     self._fill_props()
     self._loading = False
 
-  def set_skin_overrides(self, names):
+  def set_skin_overrides(self, names, skin_dir=None):
+    self.skin_dir = skin_dir
     self.skin_overrides = {name.lower() for name in names}
     if self.material:
       self._update_colour()
@@ -703,8 +720,13 @@ class MaterialPanel(QtWidgets.QWidget):
     name = self.material.texture('txDiffuse') or ''
     overridden = name.lower() in self.skin_overrides
     rgba = None if overridden else convert.diffuse_colour(self.model, self.material)
-    self.colour.setEnabled(rgba is not None)
+    masked = None if overridden or rgba is not None else convert.masked_sample_rgb(self.model, self.material)
+    editable = rgba is not None or masked is not None
+    self.edit_sample.setEnabled(editable and name.lower().endswith('_sdk_color.dds'))
+    self.colour.setEnabled(editable)
     self.opacity.setEnabled(rgba is not None)
+    if masked is not None:
+      rgba = (*masked, 255)
     if rgba is not None and not self.opacity.slider.isSliderDown():
       self.opacity.set_value(rgba[3] / 255)
     if rgba is None:
@@ -717,10 +739,26 @@ class MaterialPanel(QtWidgets.QWidget):
     self.colour.setIcon(QtGui.QIcon(swatch))
     self.colour.setText(colour.name().upper() + '   Change…')
 
-  def _choose_colour(self):
+  def _choose_colour(self, *, fresh=False):
+    self._commit_opacity()
     rgba = convert.diffuse_colour(self.model, self.material)
+    masked = convert.masked_sample_rgb(self.model, self.material) if rgba is None else None
     if rgba is None:
-      return
+      if not fresh and masked is None:
+        return
+      rgba = (*masked, 255) if masked is not None else (255, 255, 255, 255)
+    mask = None
+    if fresh or masked is not None:
+      from PIL import Image
+      from ..viewer import _skin_files
+      name = (self.material.texture('txDiffuse') or '').lower()
+      path = _skin_files(self.skin_dir).get(name) if name in self.skin_overrides else None
+      try:
+        alpha, mask = convert.sample_alpha(self.model, self.material, path)
+      except (OSError, ValueError, NotImplementedError, Image.DecompressionBombError) as exc:
+        QtWidgets.QMessageBox.warning(self, 'Diffuse alpha', f'Cannot read the alpha channel. {exc}')
+        return
+      rgba = (*rgba[:3], alpha)
     dialog = QtWidgets.QColorDialog(QtGui.QColor(*rgba), self)
     dialog.setWindowTitle('Diffuse colour — ' + self.material.name)
     dialog.setOption(QtWidgets.QColorDialog.DontUseNativeDialog)
@@ -728,13 +766,16 @@ class MaterialPanel(QtWidgets.QWidget):
     dialog.setCurrentColor(QtGui.QColor(*rgba))   # the option resets alpha
     lift_dark_picks(dialog)
     add_opacity_slider(dialog)
+    if mask is not None:
+      dialog.layout().addWidget(QtWidgets.QLabel(
+        'Using the original alpha mask. Opacity scales the mask (100% keeps it unchanged).'))
     dialog.currentColorChanged.connect(
-      lambda colour: self.colour_preview.emit(self.material, colour.getRgbF()))
+      lambda colour: self.colour_preview.emit(self.material, colour.getRgbF() + (mask is not None,)))
     try:
-      if dialog.exec() == QtWidgets.QDialog.Accepted and self.colour.isEnabled():
+      if dialog.exec() == QtWidgets.QDialog.Accepted and (fresh or self.colour.isEnabled()):
         selected = dialog.currentColor().getRgb()
-        if selected != rgba or not self.material.texture('txDiffuse'):
-          convert.set_diffuse_colour(self.model, self.material, selected)
+        if fresh or selected != rgba or not self.material.texture('txDiffuse'):
+          convert.set_diffuse_colour(self.model, self.material, selected, fresh=fresh, mask=mask)
           self._fill_samplers()
           self._update_colour()
           self.changed.emit('colour')
@@ -751,9 +792,11 @@ class MaterialPanel(QtWidgets.QWidget):
     self._opacity_value = value
     self.colour_preview.emit(self.material, (rgba[0] / 255, rgba[1] / 255,
                                              rgba[2] / 255, value))
-    self._opacity_timer.start()
+    if not self.opacity.slider.isSliderDown():
+      self._opacity_timer.start()
 
   def _commit_opacity(self):
+    self._opacity_timer.stop()
     value, self._opacity_value = self._opacity_value, None
     if value is None or not self.material:
       return
@@ -843,14 +886,26 @@ class MaterialPanel(QtWidgets.QWidget):
     new = self.shader.currentText().strip()
     if not new or new == self.material.shader:
       return
+    before = self.material.blend
     shaders.apply_preset(self.material, new)
+    self._sync_blend(before)
     self.show_material(self.material, self.model)
     self.changed.emit('shader')
+
+  def _sync_blend(self, before):
+    # Explicit blend changes only. Preserve custom passes on load/save.
+    if self.material.blend != before:
+      index = next(i for i, mat in enumerate(self.model.materials) if mat is self.material)
+      for node, _, _ in self.model.meshes():
+        if node.material == index:
+          node.transparent = self.material.blend == kn5.BLEND_ALPHA
 
   def _render_changed(self, *_):
     if self._loading or not self.material:
       return
+    before = self.material.blend
     self.material.blend = self.blend.currentData()
+    self._sync_blend(before)
     self.material.alpha_tested = self.alpha.isChecked()
     self.material.depth_mode = self.depth.currentData()
     self.changed.emit('render')

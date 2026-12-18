@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 
 from ..acdata import DATA_FILES, IniDoc, LutDoc, kind_of, read_text
+from .. import physics_presets
 
 ROLE_PATH = Qt.UserRole + 1
 
@@ -85,10 +87,13 @@ class DataWindow(QtWidgets.QMainWindow):
     self.setWindowFlag(Qt.Window, True)
     self.resize(1200, 760)
     self.folder = None
+    self.source = None
     self.docs = {}          # path -> IniDoc / LutDoc / str (text)
     self.dirty = set()
     self.current = None
     self._loading = False
+    self.preset_edits = []
+    self.preset_files = {}
 
     split = QtWidgets.QSplitter()
     left = QtWidgets.QWidget()
@@ -137,6 +142,30 @@ class DataWindow(QtWidgets.QMainWindow):
     head.addWidget(self.save_btn)
     rl.addLayout(head)
 
+    controls = QtWidgets.QHBoxLayout()
+    self.tune_btn = QtWidgets.QPushButton('Tune physics…')
+    self.tune_btn.clicked.connect(lambda:self.tune_physics())
+    controls.addWidget(self.tune_btn)
+    self.lab_btn = QtWidgets.QPushButton('Dyno && suspension…')
+    self.lab_btn.setToolTip('Power, acceleration, engine test and suspension geometry using the current Car data edits.')
+    self.lab_btn.clicked.connect(self.open_lab)
+    controls.addWidget(self.lab_btn)
+    controls.addSpacing(10)
+    controls.addWidget(QtWidgets.QLabel('Physics preset'))
+    self.physics_preset = QtWidgets.QComboBox()
+    self.physics_preset.addItems(list(physics_presets.PROFILES))
+    for i,profile in enumerate(physics_presets.PROFILES.values()):
+      self.physics_preset.setItemData(i,profile.description,Qt.ToolTipRole)
+    controls.addWidget(self.physics_preset)
+    self.preview_btn = QtWidgets.QPushButton('Preview changes…')
+    self.preview_btn.clicked.connect(self.preview_preset)
+    controls.addWidget(self.preview_btn)
+    self.undo_preset_btn = QtWidgets.QPushButton('Undo tuning')
+    self.undo_preset_btn.clicked.connect(self.undo_preset)
+    controls.addWidget(self.undo_preset_btn)
+    controls.addStretch()
+    rl.addLayout(controls)
+
     self.tabs = QtWidgets.QTabWidget()
     # Form (INI)
     self.form = QtWidgets.QTreeWidget()
@@ -167,6 +196,8 @@ class DataWindow(QtWidgets.QMainWindow):
     trow = QtWidgets.QHBoxLayout()
     b_add = QtWidgets.QPushButton('Add row')
     b_del = QtWidgets.QPushButton('Remove row')
+    self.row_buttons = (b_add, b_del)
+    self.edit_triggers = (self.form.editTriggers(), self.table.editTriggers())
     b_add.clicked.connect(self._add_row)
     b_del.clicked.connect(self._remove_row)
     trow.addWidget(b_add)
@@ -202,7 +233,31 @@ class DataWindow(QtWidgets.QMainWindow):
     self.car_title = title
     self.docs = {}
     self.dirty = set()
-    self.folder_label.setText(folder)
+    from ..cardata import CarData
+    self.source = CarData(os.path.dirname(folder))
+    packed = self.source.packed
+    self.preset_edits.clear()
+    self.preset_files.clear()
+    for widget in (self.tune_btn,self.physics_preset,self.preview_btn):
+      widget.setEnabled(not packed)
+      widget.setToolTip('Packed data.acd is read-only.' if packed else
+                        'Calculate handling for this car and review the proposed values.')
+    self.current = None
+    self._loading = True
+    self.text.clear()
+    self.title.clear()
+    self.subtitle.clear()
+    self.form.clear()
+    self.table.setRowCount(0)
+    self.graph.set_points([])
+    self._loading = False
+    self.text.setReadOnly(packed)
+    for widget, triggers in zip((self.form, self.table), self.edit_triggers):
+      widget.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers if packed else triggers)
+    for b in self.row_buttons:
+      b.setEnabled(not packed)
+    self.folder_label.setText(self.source.error or
+                              (f'{self.source.path} - Read-only' if packed else str(folder)))
     self._fill_files()
     self._update_title()
 
@@ -222,7 +277,8 @@ class DataWindow(QtWidgets.QMainWindow):
       self.files.addTopLevelItem(g)
       groups[title] = g
     try:
-      names = sorted(os.listdir(self.folder), key=str.lower)
+      names = sorted(self.source.files if self.source.packed else os.listdir(self.folder),
+                     key=str.lower)
     except OSError:
       names = []
     physics = order[0][1]
@@ -234,7 +290,7 @@ class DataWindow(QtWidgets.QMainWindow):
               'suspension_graphics.ini', 'wing_animations.ini')
     for name in names:
       path = os.path.join(self.folder, name)
-      if not os.path.isfile(path) or name.lower().endswith('.bak'):
+      if (not self.source.packed and not os.path.isfile(path)) or name.lower().endswith('.bak'):
         continue
       low = name.lower()
       if low in physics:
@@ -284,7 +340,11 @@ class DataWindow(QtWidgets.QMainWindow):
   def _doc(self, path):
     if path not in self.docs:
       k = kind_of(path)
-      if k == 'ini':
+      if self.source.packed:
+        from ..acdata import decode_text
+        text = decode_text(self.source.read(os.path.basename(path)))[0]
+        self.docs[path] = IniDoc(text) if k == 'ini' else LutDoc(text) if k == 'lut' else text
+      elif k == 'ini':
         self.docs[path] = IniDoc.load(path)
       elif k == 'lut':
         self.docs[path] = LutDoc.load(path)
@@ -458,6 +518,10 @@ class DataWindow(QtWidgets.QMainWindow):
   def reload_clean_files(self):
     """Re-reads files changed on disk by another program, unless they
     have unsaved edits here."""
+    if self.source and (self.source.packed or self.source.path.is_file()):
+      if not self.dirty:
+        self.set_folder(self.folder, self.car_title)
+      return
     for path in list(self.docs):
       if path in self.dirty:
         continue
@@ -481,6 +545,138 @@ class DataWindow(QtWidgets.QMainWindow):
         if path == self.current:
           self._file_selected()
 
+  def _check_preset_files(self):
+    if not self.source or self.source.packed or self.source.path.is_file():
+      raise ValueError('Packed data.acd is read-only.')
+    folder = Path(self.folder)
+    if folder.is_symlink() or (hasattr(folder,'is_junction') and folder.is_junction()):
+      raise ValueError('Cannot apply a preset to a linked data folder.')
+    if any(Path(p).is_symlink() for p in self.dirty):
+      raise ValueError('Cannot replace linked files with a preset.')
+    wheel = getattr(self.parent(),'wheel_window',None)
+    if wheel and wheel.dirty and Path(wheel.setup.data_dir)==Path(self.folder):
+      raise ValueError('Save or revert the pending Wheel placement edits first.')
+    for path,raw in self.preset_files.items():
+      if Path(path).read_bytes()!=raw:
+        raise ValueError(f'{Path(path).name} changed outside Car data. Reload and preview again.')
+
+  def preview_preset(self):
+    self.tune_physics(review=True)
+
+  def open_lab(self):
+    from .vehicle_lab import open_lab
+    open_lab(self.parent(),window=self)
+
+  def tune_physics(self, *, review=False, direct=False):
+    from .physics_preview import PhysicsPreview
+    try:
+      self._check_preset_files()
+      self.reload_clean_files()
+      paths = {p.name.lower():str(p) for p in Path(self.folder).iterdir()
+               if p.name.lower() in physics_presets.FILES and p.is_file()}
+      if any(Path(path).is_symlink() for path in paths.values()):
+        raise ValueError('Cannot apply a preset to linked physics files.')
+      if 'engine.ini' in paths:
+        from .. import engine_power
+        try:
+          curve = engine_power.filename(self._doc(paths['engine.ini']))
+        except ValueError:
+          curve = None  # The Engine tab explains unsupported maps.
+        if curve and curve.endswith('.lut'):
+          for lut in Path(self.folder).iterdir():
+            if lut.name.lower()==curve and lut.is_file() and not lut.is_symlink():
+              paths[curve] = str(lut)
+              break
+      snapshot = {path:Path(path).read_bytes() for path in paths.values()}
+      docs = {name:self._doc(path) for name,path in paths.items()}
+      owner = self.parent()
+      car = getattr(owner,'car',None)
+      model = owner.model if car and Path(car.data_dir)==Path(self.folder) else None
+      name = self.physics_preset.currentText() if review else physics_presets.CURRENT
+      dialog = PhysicsPreview(self,docs,name,model,direct=direct and not self.dirty,review=review)
+      try:
+        if dialog.exec()!=QtWidgets.QDialog.Accepted:
+          return
+        if dialog.replacement:
+          self._check_preset_files()
+          swap,changes = dialog.replacement
+          if self.dirty or swap.data!=Path(self.folder):
+            raise ValueError('Car data changed. Reopen the physics preview.')
+          backup = swap.commit(changes)
+          self.set_folder(self.folder,self.car_title)
+          self.data_changed.emit()
+          message = f'{swap.label} imported from {swap.donor.name}. Backup: {backup}'
+          self.statusBar().showMessage(message,15000)
+          if owner is not None and hasattr(owner,'statusBar'):
+            owner.statusBar().showMessage(message,15000)
+          return
+        if not dialog.changes:
+          return
+        name,save_now = dialog.profile,dialog.save_now
+        self._check_preset_files()
+        if any(Path(p).read_bytes()!=raw for p,raw in snapshot.items()):
+          raise ValueError('Car data changed during preview. Preview the preset again.')
+        edits = {paths[n]:doc for n,doc in dialog.changes.items()}
+      finally:
+        dialog.deleteLater()
+      self.preset_edits.append({p:(self.docs[p],p in self.dirty,doc.text()) for p,doc in edits.items()})
+      self.preset_files.update(snapshot)
+      self.docs.update(edits)
+      self.dirty.update(edits)
+      self._show_preset_edits(edits)
+      if name in physics_presets.PROFILES:
+        self.physics_preset.setCurrentText(name)
+      if save_now and self.save_all():
+        if owner is not None and hasattr(owner,'statusBar'):
+          owner.statusBar().showMessage(self.statusBar().currentMessage(),10000)
+        return
+      if direct:
+        self.show()
+        self.raise_()
+        self.activateWindow()
+      self.statusBar().showMessage(f'{name} staged · {len(edits)} files. Save all to write the changes.')
+    except (OSError,ValueError) as exc:
+      QtWidgets.QMessageBox.warning(self,'Physics',str(exc))
+
+  def undo_preset(self):
+    if not self.preset_edits:
+      return
+    edits = self.preset_edits[-1]
+    if any(self._doc_text(self.docs[p])!=text for p,(_,_,text) in edits.items()):
+      self.statusBar().showMessage('A tuned file has newer edits. Undo skipped to keep them.',7000)
+      return
+    self.preset_edits.pop()
+    for path,(doc,was_dirty,_) in edits.items():
+      self.docs[path] = doc
+      if not was_dirty:
+        self.dirty.discard(path)
+    if not self.preset_edits:
+      self.preset_files.clear()
+    self._show_preset_edits(edits)
+    self.statusBar().showMessage('Physics edits undone.',4000)
+
+  def _show_preset_edits(self,edits):
+    first = None
+    for i in range(self.files.topLevelItemCount()):
+      group = self.files.topLevelItem(i)
+      for j in range(group.childCount()):
+        item = group.child(j)
+        path = item.data(0,ROLE_PATH)
+        if path in edits:
+          item.setText(0,Path(path).name + (' •' if path in self.dirty else ''))
+          if first is None:
+            first = item
+    if self.current in edits:
+      doc = self.docs[self.current]
+      if isinstance(doc,LutDoc):
+        self._fill_table(doc)
+      else:
+        self._fill_form(doc)
+      self._fill_text()
+    elif first is not None:
+      self.files.setCurrentItem(first)
+    self._update_title()
+
   # Saving ------------------------------------------------------------------
   def _mark_dirty(self):
     self.dirty.add(self.current)
@@ -494,10 +690,54 @@ class DataWindow(QtWidgets.QMainWindow):
     star = ' •' if self.dirty else ''
     self.setWindowTitle(f'Car data — {t}{star}' if t else f'Car data{star}')
     self.save_btn.setEnabled(bool(self.dirty))
+    self.undo_preset_btn.setEnabled(bool(self.preset_edits))
 
   def save_all(self):
+    if self.source and (self.source.packed or self.source.path.is_file()):
+      QtWidgets.QMessageBox.warning(self, 'Car data', 'Packed data.acd is read-only.')
+      return False
+    if self.preset_edits:
+      try:
+        self._check_preset_files()
+      except (OSError,ValueError) as exc:
+        QtWidgets.QMessageBox.warning(self,'Physics preset',str(exc))
+        return False
+    # Check before writing ANY dirty document, so declining leaves them all intact.
+    model = getattr(self.parent(), 'model', None)
+    for path in self.dirty:
+      if model is not None and Path(path).name.lower() == 'lights.ini':
+        from .. import effects
+        from ..lamps import Lamps
+        try:
+          raw = effects.read(Path(path).parent.parent / 'extension/ext_config.ini')
+        except OSError as exc:
+          QtWidgets.QMessageBox.warning(self, 'Check lights', str(exc))
+          return False
+        report = Lamps(self._doc_text(self.docs[path]), effects.decode(raw)[0],
+                       {n.name for n, _, _ in model.meshes()})
+        if report.issues and QtWidgets.QMessageBox.question(
+            self, 'Light conflicts', report.summary() + '\n\nSave all changes anyway?',
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+          return False
     errors = []
-    for path in sorted(self.dirty):
+    backup = None
+    if self.preset_edits:
+      # Commit multi-file presets together using the repair tool's rollback.
+      from .. import datarepair
+      try:
+        changes = {}
+        for path in self.dirty:
+          doc = self.docs[path]
+          enc = getattr(doc,'encoding','utf-8')
+          if enc=='utf-8' and self.preset_files.get(path,b'').startswith(b'\xef\xbb\xbf'):
+            enc = 'utf-8-sig'
+          changes[Path(path).name] = self._doc_text(doc).encode(enc)
+        backup = datarepair._apply(Path(self.folder),changes)
+      except (OSError,UnicodeError) as exc:
+        QtWidgets.QMessageBox.warning(self,'Physics preset',str(exc))
+        return False
+    for path in ([] if backup else sorted(self.dirty)):
       doc = self.docs[path]
       try:
         if isinstance(doc, str):
@@ -514,10 +754,12 @@ class DataWindow(QtWidgets.QMainWindow):
       QtWidgets.QMessageBox.warning(self, 'Car data', '\n'.join(errors))
       return False
     self.dirty = set()
+    self.preset_edits.clear()
+    self.preset_files.clear()
     self._fill_files_keep()
     self._update_title()
-    self.statusBar().showMessage('Saved (originals kept as .bak); the car in '
-                                 'the editor was updated', 5000)
+    self.statusBar().showMessage(f'Saved. Backup: {backup}' if backup else
+                                 'Saved (originals kept as .bak); the car in the editor was updated', 8000)
     self.data_changed.emit()
     return True
 
@@ -545,4 +787,8 @@ class DataWindow(QtWidgets.QMainWindow):
     if self.dirty and not self._confirm():
       e.ignore()
       return
+    if self.dirty:  # Discarded edits must not survive in the hidden window.
+      self.dirty.clear()
+      self.preset_edits.clear()
+      self.preset_files.clear()
     super().closeEvent(e)

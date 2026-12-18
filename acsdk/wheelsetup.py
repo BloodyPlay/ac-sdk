@@ -21,7 +21,6 @@ import os
 from dataclasses import dataclass
 
 from . import carphysics
-from .acdata import IniDoc
 
 CORNERS = carphysics.CORNERS
 SUSP = 'suspensions.ini'
@@ -69,11 +68,14 @@ def _number(text, default):
 
 class WheelSetup:
   def __init__(self, data_dir):
+    from .cardata import data_ini, CarData
+    from pathlib import Path
     self.data_dir = data_dir
+    directory = Path(data_dir)
+    self.packed = directory.name.lower() == 'data' and CarData(directory.parent).packed
     self.docs = {}
     for name in (SUSP, CAR, 'tyres.ini'):
-      path = os.path.join(data_dir, name)
-      self.docs[name] = IniDoc.load(path) if os.path.isfile(path) else None
+      self.docs[name] = data_ini(data_dir, name)
     self.dirty = set()
 
   @property
@@ -125,6 +127,8 @@ class WheelSetup:
 
   def save(self):
     """Writes the changed files (a .bak of each original is kept once)."""
+    if self.packed or os.path.isfile(os.path.join(self.data_dir, '..', 'data.acd')):
+      raise OSError('Packed car data is read-only')
     saved = []
     for name in sorted(self.dirty):
       self.docs[name].save(os.path.join(self.data_dir, name), backup=True)

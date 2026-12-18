@@ -86,6 +86,10 @@ def validate(model: kn5.KN5, profile: str = 'generic') -> list[Issue]:
         issues.append(Issue('error', f'{sampler.name} references missing texture '
                             f'{sampler.texture}', mat.name))
 
+  from .inspection import insert_conflicts
+  for finding in insert_conflicts(model):
+    issues.append(Issue('warning', finding.message + '. Review in F7 > Transparency.', finding.mesh.name))
+
   names = set()
   seen = set()
   surfaces = []

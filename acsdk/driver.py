@@ -168,11 +168,6 @@ def trs_matrix(q, t, s=(1, 1, 1)):
 # The driver of a car folder
 # ---------------------------------------------------------------------------
 
-def _read_ini(path):
-  from .acdata import IniDoc
-  return IniDoc.load(path) if os.path.isfile(path) else None
-
-
 @dataclass
 class CarDriver:
   folder: str
@@ -185,9 +180,11 @@ class CarDriver:
   @classmethod
   def load(cls, folder):
     d = cls(folder)
-    ini = _read_ini(os.path.join(folder, 'data', 'driver3d.ini'))
+    from .cardata import CarData
+    source = CarData(folder)
+    ini = source.ini('driver3d.ini')
     if ini is None:
-      d.problems.append('data/driver3d.ini is missing: the car has no driver.')
+      d.problems.append(source.error or 'driver3d.ini is missing: the car has no driver.')
     else:
       d.model_name = (ini.get('MODEL', 'NAME') or '').strip()
       d.steer = (ini.get('STEER_ANIMATION', 'NAME') or '').strip()
@@ -366,11 +363,12 @@ def skinned_positions(mesh, world):
   return out_p.astype(np.float32), out_n.astype(np.float32), out_t.astype(np.float32)
 
 
-def posed_driver(driver_model, car_driver, frame=None):
+def posed_driver(driver_model, car_driver, frame=None, *, world=None):
   """[(mesh node, positions, normals, tangents)] of the driver in car model
   space."""
   from . import kn5
-  world = car_driver.pose(driver_model, frame)
+  if world is None:
+    world = car_driver.pose(driver_model, frame)
   out = []
   for n, _w, _p in driver_model.root.walk():
     if not n.is_mesh or n.vertices is None or not len(n.vertices):
@@ -511,7 +509,8 @@ def wheel_of(car_model, driver_ini_lock=360.0):
 
 
 def steer_lock(folder):
-  ini = _read_ini(os.path.join(folder, 'data', 'driver3d.ini'))
+  from .cardata import CarData
+  ini = CarData(folder).ini('driver3d.ini')
   try:
     return float((ini.get('STEER_ANIMATION', 'LOCK') or '360').split(';')[0])
   except (AttributeError, ValueError):
@@ -551,7 +550,7 @@ def _parents(driver_model):
 
 
 def fit_hands(car_driver, driver_model, wheel, offsets, frames=None,
-              hold=False):
+              hold=False, *, target_fn=None, sync_base=True):
   """A copy of `car_driver` with each hand moved by offsets[side] (metres, in
   the wheel's axes at straight ahead: X across, Y up the wheel, Z along the
   steering axis), turning with the wheel in every frame, the arm following
@@ -560,7 +559,8 @@ def fit_hands(car_driver, driver_model, wheel, offsets, frames=None,
   distance (m) a hand could not reach. `frames`: only these frames (preview);
   default all, and the knh gets the straight-ahead pose too. `hold`: the
   hands keep the straight-ahead grip in every frame, turning rigidly with
-  the wheel, instead of following the animation's own hand path."""
+  the wheel, instead of following the animation's own hand path. An optional
+  target_fn adjusts the world-space wrist position and rotation before IK."""
   import copy
   out = copy.deepcopy(car_driver)
   anim = out.steer_anim()
@@ -574,14 +574,17 @@ def fit_hands(car_driver, driver_model, wheel, offsets, frames=None,
   originals = {f: car_driver.pose(driver_model, f) for f in set(frames) | {mid}}
   for side, offset in offsets.items():
     offset = np.asarray(offset, np.float64)
-    if not np.any(np.abs(offset) > 1e-9):
+    if not np.any(np.abs(offset) > 1e-9) and target_fn is None and not hold:
       continue
     arm, fore, end, hand = ARM_CHAIN[side]
     tracks = {n: anim.track(n) for n in (arm, fore, hand)}
-    if any(t is None for t in tracks.values()) or any(
+    if any(t is None or not len(t.frames) for t in tracks.values()) or any(
         n not in parents for n in (arm, fore, end, hand)):
       report[side] = None
       continue
+    for t in tracks.values():
+      if len(t.frames)<count:
+        t.frames = np.pad(t.frames,((0,count-len(t.frames)),(0,0)),mode='edge')
     delta0 = offset @ wheel.axes
     worst = 0.0
     for f in frames:
@@ -597,19 +600,27 @@ def fit_hands(car_driver, driver_model, wheel, offsets, frames=None,
         R_hand = R_mid @ turn
       else:
         target = W + delta0 @ turn
+      if target_fn is not None:
+        target,R_hand = target_fn(side,f,world,target,R_hand)
+      if not np.all(np.isfinite(target)) or not np.all(np.isfinite(R_hand)):
+        raise ValueError('Invalid wrist transform.')
       l1, l2 = np.linalg.norm(E - S), np.linalg.norm(W - E)
+      if min(l1,l2)<.0002:
+        raise ValueError('Degenerate arm chain.')
       d_vec = target - S
       d = np.linalg.norm(d_vec)
       lo, hi = abs(l1 - l2) + 1e-4, l1 + l2 - 1e-4
       clamped = min(max(d, lo), hi)
       worst = max(worst, abs(d - clamped))
-      direction = d_vec / (d or 1.0)
+      direction = d_vec / d if d>1e-9 else (E-S)/l1
       target = S + direction * clamped
       a = (l1 * l1 - l2 * l2 + clamped * clamped) / (2 * clamped)
       h = math.sqrt(max(l1 * l1 - a * a, 0.0))
       pole = (E - S) - direction * np.dot(E - S, direction)
       if np.linalg.norm(pole) < 1e-6:
         pole = np.cross(direction, wheel.axes[2])
+      if np.linalg.norm(pole) < 1e-6:
+        pole = np.cross(direction,np.eye(3)[np.argmin(abs(direction))])
       pole /= np.linalg.norm(pole) or 1.0
       E_new = S + direction * a + pole * h
       Q1 = _min_rotation(E - S, E_new - S)
@@ -638,9 +649,10 @@ def fit_hands(car_driver, driver_model, wheel, offsets, frames=None,
           m[:3, :3] = rot * scale[:, None]
           t.frames[min(f, len(t.frames) - 1)] = m.reshape(16).astype(np.float32)
         else:
-          frame[0:4] = _quaternion(rot)
+          q = _quaternion(rot)
+          frame[0:4] = -q if np.dot(q,t.frames[max(0,f-1),:4])<0 else q
           t.frames[min(f, len(t.frames) - 1)] = frame.astype(np.float32)
-      if f == mid and out.knh is not None and frames is not None:
+      if sync_base and f == mid and out.knh is not None:
         for n, _w, _p in out.knh.walk():
           if n.name in rots:
             m = n.matrix.astype(np.float64)

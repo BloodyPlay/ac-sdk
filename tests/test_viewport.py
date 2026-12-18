@@ -219,3 +219,144 @@ def test_viewport_material(tmp_path):
     editor.hide()
     editor.deleteLater()
     app.processEvents()
+
+
+@pytest.mark.skipif(sys.platform.startswith('linux') and not (
+  os.getenv('DISPLAY') or os.getenv('WAYLAND_DISPLAY')), reason='Requires a desktop')
+def test_glass_over_opaque_insert(model):
+  """A solid lamp insert in an alpha material must not obscure a nearer lens."""
+  import copy
+  pytest.importorskip('PySide6')
+  pytest.importorskip('OpenGL')
+  from acsdk.ui.editor import configure_opengl, QtWidgets, Qt
+  from acsdk import viewer
+  if not QtWidgets.QApplication.instance():
+    configure_opengl()
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+  view = viewer.ModelView()
+  view.setAttribute(Qt.WA_DontShowOnScreen)
+  view.resize(180, 180)
+  view.yaw = view.pitch = 0
+  view.ground = False
+  view.shadows = False
+  view.game_shading = False
+  model.materials.append(copy.deepcopy(model.materials[0]))
+  parts = []
+  for i, z in enumerate((.1, 0.)):
+    mat = model.materials[i]
+    mat.blend = kn5.BLEND_ALPHA
+    mat.set_texture('txDiffuse', str(i))
+    pos = np.array([[-1,-1,z],[1,-1,z],[0,1,z]], np.float32)
+    parts.append(convert.make_mesh_node(str(i), pos, np.tile([0,0,1], (3,1)),
+                                        np.zeros((3,2)), np.arange(3), i))
+  try:
+    colors = []
+    for order in (parts, parts[::-1]):
+      model.root.children = order
+      scene = viewer.build_from_model(model)
+      scene.decoded.update({'0': (1,1,bytes([255,0,0,128])), '1': (1,1,bytes([0,0,255,255]))})
+      view.set_scene(scene)
+      view.show()
+      app.processEvents()
+      if not view.isValid():
+        pytest.skip('OpenGL widget unavailable')
+      image = view.grabFramebuffer()
+      assert not view.gl_error
+      colors.append(image.pixelColor(image.width()//2, image.height()//2).getRgb())
+    assert colors[0] == colors[1]
+    assert min(colors[0][0], colors[0][2]) > 25
+  finally:
+    view.hide()
+    view.deleteLater()
+    app.processEvents()
+
+
+def test_kn5_passes_keep_file_order_and_split_shared_material(model):
+  import copy
+  from types import SimpleNamespace
+  pytest.importorskip('PySide6')
+  from acsdk import viewer
+  original = model.root.children[0]
+  model.materials.append(copy.deepcopy(model.materials[0]))
+  model.root.children = [copy.deepcopy(original) for _ in range(4)]
+  for i,node in enumerate(model.root.children):
+    node.material = i % 2
+    node.transparent = i != 0
+  scene = viewer.build_from_model(model)
+  view = SimpleNamespace(scene=scene, visible=[True]*4, selected=set(), lamps={},
+                         _gl_batches=[SimpleNamespace(src=b) for b in scene.batches])
+  viewer.ModelView._rebuild_ranges(view)
+  assert [i for i,_,_ in view._transparent_draws] == [1,2,3]
+  assert view._gl_batches[0].opaque_ranges == [[0,3,False,None]]
+  assert not view._gl_batches[1].opaque_ranges
+  view.visible[2] = False
+  viewer.ModelView._rebuild_ranges(view)
+  assert [i for i,_,_ in view._transparent_draws] == [1,3]
+
+
+@pytest.mark.skipif(sys.platform.startswith('linux') and not (
+  os.getenv('DISPLAY') or os.getenv('WAYLAND_DISPLAY')), reason='Requires a desktop')
+def test_glass_transmission():
+  """Read actual pixel contrast of an emissive insert through a single cover."""
+  pytest.importorskip('PySide6')
+  pytest.importorskip('OpenGL')
+  from acsdk.ui.editor import configure_opengl, QtWidgets, Qt
+  from acsdk import viewer
+  if not QtWidgets.QApplication.instance():
+    configure_opengl()
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+  view = viewer.ModelView()
+  view.setAttribute(Qt.WA_DontShowOnScreen)
+  view.resize(180, 180)
+  view.ground = view.shadows = False
+  view.game_shading = True
+  lens = kn5.Material('cover', blend=kn5.BLEND_ALPHA)
+  insert = kn5.Material('emitter')
+  nodes = []
+  for i, mat in enumerate((lens, insert)):
+    mat.set_texture('txDiffuse', mat.name)
+    for k in ('ksAmbient', 'ksDiffuse', 'ksSpecular'):
+      mat.set_prop(k, 0)
+    z = .1 if i == 0 else 0
+    pos = np.array([[-1,-1,z],[1,-1,z],[0,1,z]], np.float32)
+    node = convert.make_mesh_node(mat.name, pos, np.tile([0,0,1],(3,1)),
+                                  np.zeros((3,2)), np.arange(3), i)
+    node.transparent = i == 0
+    nodes.append(node)
+  lens.set_prop('fresnelC', .84)
+  lens.set_prop('fresnelMaxLevel', .84)
+  lens.set_prop('fresnelEXP', 3)
+  model = kn5.KN5(root=kn5.Node(kn5.NODE, 'root', children=nodes), materials=[lens,insert])
+  try:
+    for shader in ('ksPerPixelSimpleRefl','ksPerPixelReflection'):
+      lens.shader = shader
+      scene = viewer.build_from_model(model)
+      scene.decoded.update({'cover': (1,1,bytes([70,0,0,99])), 'emitter': (1,1,b'\xff'*4)})
+      view.set_scene(scene)
+      view.yaw = view.pitch = 0
+      view.show()
+      app.processEvents()
+      if not view.isValid():
+        pytest.skip('OpenGL widget unavailable')
+
+      def contrast():
+        pixels = []
+        for red in (0., .6):
+          view.set_lamps({'emitter':(red,0,0)})
+          image = view.grabFramebuffer()
+          assert not view.gl_error
+          pixels.append(image.pixelColor(image.rect().center()).red())
+        return pixels[1] - pixels[0]
+
+      view.set_visible(0, False)
+      bare = contrast()
+      assert bare > 100
+      view.set_visible(0, True)
+      for additive, c, effective in ((0, .84, .84), (0, .06, .06), (.01, .84, 0)):
+        lens.set_prop('isAdditive', additive)
+        lens.set_prop('fresnelC', c)
+        assert contrast() / bare == pytest.approx((1 - 99/255) * (1 - effective), abs=.02)
+  finally:
+    view.hide()
+    view.deleteLater()
+    app.processEvents()

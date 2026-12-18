@@ -8,6 +8,17 @@ from PySide6 import QtCore, QtWidgets
 from PySide6.QtCore import Qt
 
 from .. import carfolder, universal
+from ..physics_presets import PROFILES
+
+
+def physics_combo():
+  combo = QtWidgets.QComboBox()
+  combo.addItem('Keep base settings',None)
+  for name,profile in PROFILES.items():
+    combo.addItem(name,name)
+    combo.setItemData(combo.count()-1,profile.description,Qt.ToolTipRole)
+  combo.setToolTip('Tune handling before the wheel geometry and ride height are fitted.')
+  return combo
 
 
 class SaveCarDialog(QtWidgets.QDialog):
@@ -69,6 +80,8 @@ class SaveCarDialog(QtWidgets.QDialog):
     drow.addWidget(b_donor)
     form.addRow('', self.use_donor)
     form.addRow('Donor car', drow)
+    self.physics = physics_combo()
+    form.addRow('Physics preset', self.physics)
     lay.addLayout(form)
 
     self.note = QtWidgets.QLabel()
@@ -102,6 +115,7 @@ class SaveCarDialog(QtWidgets.QDialog):
       self._new_target = not exists
       with QtCore.QSignalBlocker(self.use_donor):
         self.use_donor.setChecked(self._new_target)
+    self.physics.setEnabled(self.use_donor.isChecked())
     existing_model = carfolder.lods_model(dest) if exists else None
     if not self.model_file.isModified():
       self.model_file.setText(existing_model or
@@ -110,7 +124,9 @@ class SaveCarDialog(QtWidgets.QDialog):
     if not carfolder.is_ac_dir(self.ac.text().strip()) and not self.custom:
       notes.append('Assetto Corsa was not found; pick the game folder, or the '
                    'mod will be saved in your home folder.')
-    if exists:
+    if exists and self.use_donor.isChecked():
+      notes.append('Building the base replaces existing physics. The old data folder is backed up.')
+    elif exists:
       notes.append('This car folder already exists: the model is written '
                    'into it (the old .kn5 is kept as .kn5.bak), lods.ini is '
                    'pointed at it, and its physics, UI and skins are kept.')
@@ -171,4 +187,5 @@ class SaveCarDialog(QtWidgets.QDialog):
       'name': self.name.text().strip(),
       'brand': self.brand.text().strip(),
       'donor': self.donor.text().strip() if self.use_donor.isChecked() else None,
+      'preset': self.physics.currentData() if self.use_donor.isChecked() else None,
     }

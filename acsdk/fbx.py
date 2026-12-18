@@ -14,6 +14,8 @@ Transform maths follow the FBX SDK documentation:
 from __future__ import annotations
 
 import math
+import hashlib
+from pathlib import Path
 import os
 import re
 import struct
@@ -219,6 +221,16 @@ class SceneMaterial:
   shininess: float = 20.0      # Phong exponent (Blender: from roughness)
   metallic: float = 0.0        # FBX ReflectionFactor (Blender: metallic)
   emissive: tuple = (0.0, 0.0, 0.0)   # colour * strength
+  blender: bool = False
+  roughness: float | None = None
+  transmission: float = 0.
+  strength: float = 1.
+  ao_factor: float = 1.
+  coat: float = 0.
+  coat_roughness: float = .1
+  emission_strength: float = 0.
+  channels: dict = field(default_factory=dict)
+  uv_transform: tuple | None = None
 
 
 @dataclass
@@ -500,10 +512,131 @@ def _build_geometry(geom, geo_matrix, basis, scale):
   return out
 
 
-def load(path, force_up=None, scale_override=None) -> Scene:
+class TextureLibrary:
+  """Resolve moved assets and keep distinct files with the same KN5 basename."""
+  def __init__(self,path,extra=None):
+    p = Path(path).absolute()
+    self.base = p.parent
+    self.stem = p.stem.lower()
+    self.folders = [self.base/d for d in (p.stem+'.fbm','texture','textures','tex','Textures')]
+    if extra:
+      self.folders.insert(0,Path(extra))
+    self.index = None
+    self.same = {}
+    self.sources = {}
+    self.names = set()
+
+  def resolve(self,name,*paths):
+    for path in paths:
+      if not path:
+        continue
+      path = str(path).replace('\\','/')
+      if path.startswith('//'):
+        continue
+      p = self.base/path
+      if p.is_file():
+        return str(p)
+    if (self.base/name).is_file():
+      return str(self.base/name)
+    if self.index is None:
+      self.index = {}
+      for folder in dict.fromkeys(self.folders):
+        if not folder.is_dir():
+          continue
+        for root,dirs,files in os.walk(folder):
+          dirs[:] = [d for d in dirs if not d.startswith(('.', 'sound_backup_sdk_', 'data_backup_sdk_'))
+                     and not getattr(Path(root)/d,'is_junction',lambda:False)()]
+          for file in files:
+            self.index.setdefault(file.lower(),set()).add(Path(root)/file)
+    hits = self.index.get(name.lower(),set())
+    if len(hits)>1:
+      for path in paths:
+        if path:
+          parts = str(path).replace('\\','/').lower().split('/')
+          for length in range(len(parts),1,-1):
+            exact = [p for p in hits if p.as_posix().lower().endswith('/'+'/'.join(parts[-length:]))]
+            if len(exact)==1:
+              return str(exact[0])
+      # A versioned source can live beside several exports of the same model.
+      matches = [p for p in hits if p.parent.suffix.lower()=='.fbm' and
+                 (self.stem==p.parent.stem.lower() or self.stem.startswith(p.parent.stem.lower()+' '))]
+      if len(matches)==1:
+        return str(matches[0])
+      # Copies in several export folders are safe when the bytes agree.
+      key = name.lower()
+      if key not in self.same:
+        self.same[key] = None
+        if len({p.stat().st_size for p in hits})==1:
+          digests = set()
+          for p in hits:
+            with p.open('rb') as fp:
+              digest = hashlib.sha256()
+              for block in iter(lambda:fp.read(1024*1024),b''):
+                digest.update(block)
+              digests.add(digest.digest())
+            if len(digests)>1:
+              break
+          if len(digests)==1:
+            self.same[key] = str(min(hits))
+      return self.same[key]
+    return str(next(iter(hits))) if len(hits)==1 else None
+
+  def texture(self,base,data,*paths):
+    base = re.split(r'[\\/]',base)[-1] or 'image.png'
+    resolved = None if data else self.resolve(base,*paths)
+    key = (base.lower(),hashlib.sha256(data).digest() if data else
+           os.path.normcase(os.path.abspath(resolved)) if resolved else tuple(paths))
+    if key not in self.sources:
+      stem,ext = os.path.splitext(base)
+      name = base
+      i = 1
+      while name.lower() in self.names:
+        i += 1
+        name = f'{stem}_{i}{ext}'
+      self.names.add(name.lower())
+      self.sources[key] = SceneTexture(name,resolved,data)
+    return self.sources[key]
+
+
+def _texture_role(prop,blender):
+  p = prop.lower().replace(' ','').replace('_','')
+  if 'normal' in p or 'bump' in p:
+    return 'normal'
+  if 'transparent' in p or 'opacity' in p or p=='alpha' or (blender and 'transparency' in p):
+    return 'alpha'
+  if 'emiss' in p:
+    return 'emissive'
+  if blender:
+    if 'rough' in p or 'shininess' in p:
+      return 'roughness'
+    if 'metal' in p or 'reflection' in p:
+      return 'metallic'
+    if 'specular' in p:
+      return 'specular'
+    if 'diffuse' not in p and 'basecolor' not in p and p:
+      return None
+  if 'specular' in p or 'reflection' in p or 'shininess' in p:
+    return 'maps'
+  return 'diffuse'
+
+
+def _blender_uv(props):
+  # Blender's FBX exporter stores reciprocal scales and negated rotations.
+  translation = _vec(props,'Translation',(0.,0.,0.))
+  x,y,_ = _vec(props,'Scaling',(1.,1.,1.))
+  angle = -_vec(props,'Rotation',(0.,0.,0.))[2]
+  c,s = math.cos(angle),math.sin(angle)
+  x,y = x or 1.,y or 1.
+  return (c/x,-s/y,s/x,c/y,translation[0],translation[1])
+
+
+def load(path, force_up=None, scale_override=None, *, materials='auto', texture_dir=None) -> Scene:
   """Loads an FBX file. `force_up` may be 'Y' or 'Z' to override the
   file's axis settings; `scale_override` sets metres per file unit."""
   root = parse(path)
+  header = root.find('FBXHeaderExtension')
+  creator = root.value('Creator') or (header and header.value('Creator')) or ''
+  blender = materials=='blender' or (materials=='auto' and 'blender' in str(creator).lower())
   objects = root.find('Objects')
   if objects is None:
     raise FBXError('The FBX file has no objects.')
@@ -538,12 +671,11 @@ def load(path, force_up=None, scale_override=None) -> Scene:
       op_links.setdefault(child, []).append((parent, c.props[3]))
       children_of.setdefault(parent, []).append(child)
 
-  base_dir = os.path.dirname(os.path.abspath(path))
   warnings = []
 
   # Textures
   textures = {}
-  tex_by_name = {}
+  library = TextureLibrary(path,texture_dir)
 
   def texture_for(tid):
     if tid in textures:
@@ -570,32 +702,9 @@ def load(path, force_up=None, scale_override=None) -> Scene:
             data = None
         if not fname:
           fname = v.value('FileName') or v.value('Filename') or ''
+        rel = rel or v.value('RelativeFilename') or ''
     base = re.split(r'[\\/]', fname or rel)[-1] or _split_name(node.props[1])[0]
-    resolved = None
-    for cand in (rel, fname):
-      if not cand:
-        continue
-      cand_n = cand.replace('\\', os.sep).replace('/', os.sep)
-      for p in (cand_n, os.path.join(base_dir, cand_n)):
-        if os.path.isfile(p):
-          resolved = p
-          break
-      if resolved:
-        break
-    if not resolved:
-      for d in ('', 'texture', 'textures', 'tex'):
-        p = os.path.join(base_dir, d, base)
-        if os.path.isfile(p):
-          resolved = p
-          break
-    key = base.lower()
-    t = tex_by_name.get(key)
-    if t is None:
-      t = SceneTexture(base, resolved, data)
-      tex_by_name[key] = t
-    else:
-      t.path = t.path or resolved
-      t.data = t.data or data
+    t = library.texture(base,data,rel,fname)
     textures[tid] = t
     return t
 
@@ -637,25 +746,30 @@ def load(path, force_up=None, scale_override=None) -> Scene:
     m.metallic = max(0.0, min(1.0, num('ReflectionFactor', 0.0)))
     efac = num('EmissiveFactor', 0.0)
     m.emissive = tuple(c * efac for c in rgb('EmissiveColor', (0, 0, 0)))
+    if blender:
+      m.blender = True
+      m.specular = min(1.,max(0.,num('SpecularFactor',.5)))
+      m.roughness = max(0.,1.-math.sqrt(m.shininess/100.))
+      m.emission_strength = efac
+      m.strength = num('BumpFactor',1.)
+    transforms = set()
     for cid in children_of.get(mid, []):
       cn = by_id.get(cid)
       if cn is None or cn.name != 'Texture':
         continue
-      role = 'diffuse'
-      for parent, prop in op_links.get(cid, []):
-        if parent == mid:
-          p = prop.lower()
-          if 'normal' in p or 'bump' in p:
-            role = 'normal'
-          elif 'specular' in p or 'reflection' in p or 'shininess' in p:
-            role = 'maps'
-          elif 'transparent' in p or 'opacity' in p:
-            role = 'alpha'
-          elif 'emissive' in p:
-            role = 'emissive'
-          else:
-            role = 'diffuse'
-      m.textures.setdefault(role, texture_for(cid))
+      links = [prop for parent,prop in op_links.get(cid,[]) if parent==mid]
+      for prop in links or ['']:
+        role = _texture_role(prop,blender)
+        if role:
+          m.textures.setdefault(role,texture_for(cid))
+          if blender:
+            transforms.add(_blender_uv(_props70(cn)))
+    if len(transforms)==1:
+      uv = transforms.pop()
+      if uv!=(1.,0.,0.,1.,0.,0.):
+        m.uv_transform = uv
+    elif transforms:
+      warnings.append(f'{m.name} · Different texture transforms need baking to one UV set.')
     materials[mid] = m
     return m
 
@@ -712,6 +826,6 @@ def load(path, force_up=None, scale_override=None) -> Scene:
   return Scene(
     path=path, roots=roots,
     materials=list({id(m): m for m in materials.values()}.values()),
-    textures=list(tex_by_name.values()), unit_scale=scale,
+    textures=list(library.sources.values()), unit_scale=scale,
     up_axis=axis_name, warnings=warnings,
   )

@@ -28,7 +28,7 @@ def _assets(folder, cid):
   (dst / 'GUIDs.txt').write_text(ids.replace('/ac_base', '/' + cid), encoding='utf-8')
 
 
-def create(model, dest, model_file, name='', brand='', project=None):
+def create(model, dest, model_file, name='', brand='', project=None, *, preset=None):
   """Stage and validate the car before publishing. Leave the input model intact."""
   dest = Path(dest).absolute()
   cid = dest.name
@@ -60,7 +60,7 @@ def create(model, dest, model_file, name='', brand='', project=None):
     if reference:
       _assets(folder, cid)
     result = carbase.build_base(fitted, folder, model_file=model_file,
-                                car_name=name or cid, reference=reference)
+                                car_name=name or cid, reference=reference, preset=preset)
     if reference:
       result['copied'].extend(['steer.ksanim', 'driver_base_pos.knh', cid + '.bank', 'GUIDs.txt'])
     else:

@@ -20,6 +20,10 @@ _KEYVAL = re.compile(r'^(\s*)([^=;\[\s][^=;]*?)(\s*=\s*)([^;\r\n]*?)(\s*)(;.*|//
 def read_text(path):
   with open(path, 'rb') as fp:
     raw = fp.read()
+  return decode_text(raw)
+
+
+def decode_text(raw):
   for enc in ('utf-8-sig', 'cp1252', 'latin-1'):
     try:
       return raw.decode(enc), enc

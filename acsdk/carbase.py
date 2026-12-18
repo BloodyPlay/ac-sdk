@@ -30,7 +30,7 @@ import shutil
 
 import numpy as np
 
-from . import acdfile, carcheck, carphysics, convert, kn5
+from . import carcheck, carphysics, convert, kn5
 from .acdata import IniDoc
 
 # Files that must exist (with these keys) for AC to create the car
@@ -71,20 +71,10 @@ class BaseError(Exception):
 # Reading a donor
 # ---------------------------------------------------------------------------
 
-def _looks_valid(files):
-  # A wrong key still gives text-like bytes; real car.ini has these headers
-  # and no control characters.
-  car = files.get('car.ini', b'')
-  if not car or not any(h in car.upper() for h in (b'[BASIC]', b'[HEADER]')):
-    return False
-  bad = sum(1 for c in car if c < 32 and c not in (9, 10, 13))
-  return bad <= len(car) // 200
-
-
 def read_donor(donor_dir) -> tuple[dict, str]:
   """{file name: bytes} of the donor's data, and where it came from."""
   data = os.path.join(donor_dir, 'data')
-  if os.path.isdir(data):
+  if os.path.isdir(data) and not os.path.isfile(os.path.join(donor_dir, 'data.acd')):
     out = {}
     for f in os.listdir(data):
       p = os.path.join(data, f)
@@ -98,22 +88,13 @@ def read_donor(donor_dir) -> tuple[dict, str]:
   acds.sort(key=lambda f: f.lower() != 'data.acd')
   if not acds:
     raise BaseError('The donor car has neither a data folder nor data.acd.')
-  with open(os.path.join(donor_dir, acds[0]), 'rb') as fp:
-    raw = fp.read()
-  names = [os.path.basename(os.path.normpath(donor_dir))]
-  names += [os.path.splitext(f)[0] for f in os.listdir(donor_dir)
-            if f.lower().endswith('.kn5') and not f.lower().startswith(
-              ('collider', 'driver'))]
-  for name in dict.fromkeys(n.lower() for n in names):
-    try:
-      files = acdfile.read_bytes(raw, acdfile.new_crypt_key(name))
-    except (EOFError, ValueError, UnicodeDecodeError):
-      continue
-    if _looks_valid(files):
-      return files, f'{acds[0]} (key "{name}")'
-  raise BaseError(f'{acds[0]} could not be decrypted: it was packed for a '
-                  'different folder name. Rename the donor folder to its '
-                  'original name, or unpack it with Content Manager.')
+  from pathlib import Path
+  from .cardata import decode_archive
+  try:
+    files, name = decode_archive(Path(donor_dir) / acds[0])
+    return files, f'{acds[0]} (key "{name}")'
+  except ValueError as exc:
+    raise BaseError(str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -173,10 +154,9 @@ def model_geometry(model):
   return wheels, (lo, hi), carphysics.front_sign_of(report)
 
 
-def fit(files, model, model_file, car_name, clean=False):
-  """Edits the donor files in place to fit the model. Returns notes."""
+def fit_running_gear(car, susp, tyres, wheels, s):
+  """Fit only wheel geometry and ride height to the KN5, after tuning."""
   notes = []
-  wheels, (blo, bhi), s = model_geometry(model)
   pos = {c: wheels[c][0] for c in wheels}
   fz = (pos['LF'][2] + pos['RF'][2]) / 2
   rz = (pos['LR'][2] + pos['RR'][2]) / 2
@@ -184,9 +164,6 @@ def fit(files, model, model_file, car_name, clean=False):
   tf = abs(pos['LF'][0] - pos['RF'][0])
   tr = abs(pos['LR'][0] - pos['RR'][0])
 
-  susp = _doc(files, 'suspensions.ini')
-  car = _doc(files, 'car.ini')
-  tyres = _doc(files, 'tyres.ini')
   old = {k: susp.get(*k.split('/')) for k in
          ('BASIC/WHEELBASE', 'FRONT/TRACK', 'REAR/TRACK')}
   cgl = _f(susp.get('BASIC', 'CG_LOCATION'), 0.55)
@@ -230,10 +207,7 @@ def fit(files, model, model_file, car_name, clean=False):
     hub = _f(susp.get(axle, 'HUB_MASS'), 0)
     frac = cgl if axle == 'FRONT' else 1 - cgl
     load = max(0.0, mass * frac / 2 - hub) * 9.81
-    x = 0.0
-    if k > 0 and load > 0:
-      x = (-k + (k * k + 4 * p * load) ** 0.5) / (2 * p) if p > 0 else load / k
-    sag[axle] = x
+    sag[axle] = carphysics.spring_sag(load,k,p)
   basey_f = _f(susp.get('FRONT', 'BASEY'), -0.1)
   fy = (pos['LF'][1] + pos['RF'][1]) / 2
   ry = (pos['LR'][1] + pos['RR'][1]) / 2
@@ -250,6 +224,17 @@ def fit(files, model, model_file, car_name, clean=False):
   if s < 0:
     notes.append('The model faces -Z; AC cars usually face +Z. Check the '
                  'direction in the game.')
+  return notes, sizes, offset
+
+
+def fit(files, model, model_file, car_name, clean=False):
+  """Edits the donor files in place to fit the model. Returns notes."""
+  wheels, (blo, bhi), s = model_geometry(model)
+  susp = _doc(files, 'suspensions.ini')
+  car = _doc(files, 'car.ini')
+  tyres = _doc(files, 'tyres.ini')
+  notes, sizes, offset = fit_running_gear(car, susp, tyres, wheels, s)
+  pos = {c: wheels[c][0] for c in wheels}
   car.set('INFO', 'SCREEN_NAME', car_name)
   car.set('INFO', 'SHORT_NAME', car_name[:12])
   if clean:
@@ -527,7 +512,7 @@ def fix_ui_car(path, name):
 # ---------------------------------------------------------------------------
 
 def build_base(model, car_dir, donor_dir=None, model_file=None,
-               car_name=None, *, reference=None):
+               car_name=None, *, reference=None, preset=None):
   """Rebuilds car_dir/data from the donor (None: the built-in clean base),
   fitted to the model.
 
@@ -555,8 +540,16 @@ def build_base(model, car_dir, donor_dir=None, model_file=None,
   if problems:
     raise BaseError('Fix the model first (Car structure):\n• ' +
                     '\n• '.join(problems))
+  tuning = []
+  if preset:
+    from .physics_presets import apply_to_base
+    try:
+      tuning = apply_to_base(files,preset)
+    except ValueError as exc:
+      raise BaseError(str(exc)) from exc
   notes, sizes, (lo, hi), offset = fit(files, model, model_file, car_name,
                                        clean=not donor_dir)
+  notes[:0] = tuning
 
   data = os.path.join(car_dir, 'data')
   backup = None
@@ -573,8 +566,11 @@ def build_base(model, car_dir, donor_dir=None, model_file=None,
   # data.acd beats the data folder in the game: move it out of the way
   acd = os.path.join(car_dir, 'data.acd')
   if os.path.isfile(acd):
-    os.replace(acd, acd + '.disabled')
-    notes.append('data.acd renamed to data.acd.disabled so the game reads '
+    disabled = acd + '.disabled'
+    if os.path.exists(disabled):
+      disabled += datetime.datetime.now().strftime('.%Y%m%d_%H%M%S_%f')
+    os.rename(acd, disabled)
+    notes.append(f'data.acd renamed to {os.path.basename(disabled)} so the game reads '
                  'the data folder.')
 
   copied = []
@@ -611,7 +607,7 @@ def build_base(model, car_dir, donor_dir=None, model_file=None,
       _shadow_png(dst, size)
       copied.append(f'{f} (generated)')
   fix_ui_car(ui, car_name)
-  return {'source': source, 'notes': notes, 'backup': backup,
+  return {'source': source, 'notes': notes, 'backup': backup, 'preset': preset,
           'copied': copied, 'tyres': sizes}
 
 
@@ -619,23 +615,24 @@ def check_folder(car_dir):
   """Problems that stop the game from loading the car: [(level, text)]."""
   out = []
   data = os.path.join(car_dir, 'data')
-  if not os.path.isdir(data):
-    if os.path.isfile(os.path.join(car_dir, 'data.acd')):
-      return out
+  from .cardata import CarData
+  source = CarData(car_dir)
+  if source.error:
+    return [('warning', source.error)]
+  if not source.packed and not os.path.isdir(data):
     return [('error', 'No data folder and no data.acd: the game cannot '
              'create this car. Use Car › Build car base.')]
   for fname, keys in REQUIRED.items():
-    p = os.path.join(data, fname)
-    if not os.path.isfile(p):
+    doc = source.ini(fname)
+    if doc is None:
       out.append(('error', f'data/{fname} is missing.'))
       continue
-    doc = IniDoc.load(p)
     for sec, key in keys:
       if doc.get(sec, key) is None:
         out.append(('error', f'data/{fname}: [{sec}] {key} is missing.'))
-  lods = os.path.join(data, 'lods.ini')
-  if os.path.isfile(lods):
-    f = IniDoc.load(lods).get('LOD_0', 'FILE')
+  lods = source.ini('lods.ini')
+  if lods:
+    f = lods.get('LOD_0', 'FILE')
     if f and not os.path.isfile(os.path.join(car_dir, f)):
       out.append(('error', f'lods.ini points at {f}, which does not exist.'))
   if not os.path.isfile(os.path.join(car_dir, 'collider.kn5')):
@@ -657,23 +654,21 @@ def missing_references(model, car_dir):
   """Entries in data/ that name nodes the model does not have, and
   animations whose .ksanim file is missing: [(level, text)]."""
   out = [(lv, '[model] ' + t) for lv, t in model_problems(model)]
-  data = os.path.join(car_dir, 'data')
-  if not os.path.isdir(data):
-    return out
+  from .cardata import CarData
+  source = CarData(car_dir)
   names = {n.name for n, _w, _p in model.root.walk()}
-  d3 = os.path.join(data, 'driver3d.ini')
-  if os.path.isfile(d3):
-    anim = IniDoc.load(d3).get('STEER_ANIMATION', 'NAME')
+  d3 = source.ini('driver3d.ini')
+  if d3:
+    anim = d3.get('STEER_ANIMATION', 'NAME')
     anim = (anim or '').split(';')[0].strip()
     if anim and not os.path.isfile(os.path.join(car_dir, 'animations', anim)):
       out.append(('error', f'animations/{anim} is missing (driver3d.ini): '
                   'copy steer.ksanim from any car with a similar steering '
                   'wheel position.'))
   for fname, (pattern, keys) in _MESH_SECTIONS.items():
-    p = os.path.join(data, fname)
-    if not os.path.isfile(p):
+    doc = source.ini(fname)
+    if doc is None:
       continue
-    doc = IniDoc.load(p)
     rx = re.compile(pattern)
     for sec in doc.sections:
       if not rx.fullmatch(sec):
@@ -681,24 +676,22 @@ def missing_references(model, car_dir):
       for k in keys:
         v = (doc.get(sec, k) or '').split(';')[0].strip()
         if v and v not in names:
-          level = 'error' if fname == 'damage.ini' else 'warning'
+          level = 'error' if fname == 'damage.ini' and not source.packed else 'warning'
           out.append((level, f'data/{fname} [{sec}] {k}={v}: no such node in '
-                      'the model' + (' (the game crashes)' if level == 'error'
+                      'the model' + (' (check damage settings)' if level == 'error'
                                      else '')))
   for fname in ('animations.ini', 'wing_animations.ini',
                 'extra_animations.ini'):
-    p = os.path.join(data, fname)
-    if not os.path.isfile(p):
+    doc = source.ini(fname)
+    if doc is None:
       continue
-    doc = IniDoc.load(p)
     for sec in doc.sections:
       f = (doc.get(sec, 'FILE') or '').split(';')[0].strip()
       if f and not os.path.isfile(os.path.join(car_dir, 'animations', f)):
         out.append(('error', f'data/{fname} [{sec}]: animations/{f} is '
                     'missing'))
-  p = os.path.join(data, 'colliders.ini')
-  if os.path.isfile(p):
-    doc = IniDoc.load(p)
+  doc = source.ini('colliders.ini')
+  if doc:
     for sec in doc.sections:
       if sec.startswith('COLLIDER_') and doc.get(sec, 'CENTRE') is None:
         out.append(('error', f'data/colliders.ini [{sec}]: CENTRE is missing '

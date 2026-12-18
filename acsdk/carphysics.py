@@ -26,12 +26,11 @@ camber and toe. Positions are in model space: +X left,
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from .acdata import IniDoc
+from .cardata import data_ini
 
 CORNERS = ('LF', 'RF', 'LR', 'RR')
 
@@ -67,12 +66,8 @@ class PhysicsLayout:
     return bool(self.positions)
 
 
-def _load(path):
-  return IniDoc.load(path) if os.path.isfile(path) else None
-
-
 def tyre_sizes(data_dir):
-  return tyre_sizes_of(_load(os.path.join(data_dir, 'tyres.ini')))
+  return tyre_sizes_of(data_ini(data_dir, 'tyres.ini'))
 
 
 def tyre_sizes_of(doc):
@@ -94,12 +89,21 @@ def tyre_sizes_of(doc):
 def load_layout(data_dir, front_sign=1, with_sag=True) -> PhysicsLayout | None:
   """Physics wheel/suspension positions in model space, or None when the
   data folder has no suspensions.ini."""
-  susp = _load(os.path.join(data_dir, 'suspensions.ini'))
+  susp = data_ini(data_dir, 'suspensions.ini')
   if susp is None:
     return None
-  return layout_from_docs(susp, _load(os.path.join(data_dir, 'car.ini')),
-                          _load(os.path.join(data_dir, 'tyres.ini')),
+  return layout_from_docs(susp, data_ini(data_dir, 'car.ini'),
+                          data_ini(data_dir, 'tyres.ini'),
                           front_sign, with_sag)
+
+
+def spring_sag(load, rate, progressive):
+  """Static wheel travel for a linear or progressive spring."""
+  if rate <= 0 or load <= 0:
+    return 0.
+  if progressive > 0:
+    return 2*load/(rate+(rate*rate+4*progressive*load)**.5)
+  return load/rate
 
 
 def layout_from_docs(susp, car, tyres=None, front_sign=1,
@@ -132,10 +136,7 @@ def layout_from_docs(susp, car, tyres=None, front_sign=1,
     x = 0.0
     if mass and k and k > 0:
       load = max(0.0, mass * frac / 2 - hub) * 9.81
-      if p > 0:
-        x = (-k + (k * k + 4 * p * load) ** 0.5) / (2 * p)
-      else:
-        x = load / k
+      x = spring_sag(load,k,p)
     sag[axle] = x
     lay.values[f'{axle}/SAG'] = x
   offset = np.zeros(3)

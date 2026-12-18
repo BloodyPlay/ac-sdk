@@ -414,19 +414,25 @@ def gl_render(positions, tris, dirs, resolution):
   return front, back
 
 
-def offscreen_render(positions, tris, dirs, resolution):
-  """gl_render in a private off-screen Qt context (no window needed)."""
+def surface_format():
   from PySide6 import QtGui
-  ctx = QtGui.QOpenGLContext()
   fmt = QtGui.QSurfaceFormat()
   fmt.setVersion(3, 3)
   fmt.setProfile(QtGui.QSurfaceFormat.CoreProfile)
-  ctx.setFormat(fmt)
+  return fmt
+
+
+def offscreen_render(positions, tris, dirs, resolution, *, surface=None):
+  """Use a private Qt context, optionally with a GUI-created surface."""
+  from PySide6 import QtGui
+  ctx = QtGui.QOpenGLContext()
+  ctx.setFormat(surface_format())
   if not ctx.create():
     raise RuntimeError('Could not create an OpenGL 3.3 context')
-  surface = QtGui.QOffscreenSurface()
-  surface.setFormat(ctx.format())
-  surface.create()
+  if surface is None:
+    surface = QtGui.QOffscreenSurface()
+    surface.setFormat(ctx.format())
+    surface.create()
   if not ctx.makeCurrent(surface):
     raise RuntimeError('Could not use the OpenGL context')
   try:

@@ -123,11 +123,13 @@ def cars_dir(ac_dir):
 
 def lods_model(folder):
   """The LOD_0 model file named in data/lods.ini, if any."""
-  p = os.path.join(folder, 'data', 'lods.ini')
-  if not os.path.isfile(p):
-    return None
-  f = IniDoc.load(p).get('LOD_0', 'FILE')
-  return f or None
+  from .cardata import CarData
+  from pathlib import PureWindowsPath
+  doc = CarData(folder).ini('lods.ini')
+  f = (doc.get('LOD_0', 'FILE') or '').strip() if doc else ''
+  if PureWindowsPath(f).name == f and f.lower().endswith('.kn5') and ':' not in f:
+    return f
+  return None
 
 
 def export_default(source, car=None, previous=None):
@@ -244,6 +246,8 @@ def default_ui_car(name):
 
 def write_lods(folder, model_file):
   """Creates or updates data/lods.ini so LOD_0 is `model_file`."""
+  if os.path.isfile(os.path.join(folder, 'data.acd')):
+    return False
   p = os.path.join(folder, 'data', 'lods.ini')
   os.makedirs(os.path.dirname(p), exist_ok=True)
   if os.path.isfile(p):
@@ -323,6 +327,8 @@ class CarProject:
   def make_structure(self, display_name=None):
     os.makedirs(self.work_dir, exist_ok=True)
     for d in SUBDIRS:
+      if d == 'data' and os.path.isfile(os.path.join(self.work_dir, 'data.acd')):
+        continue
       os.makedirs(os.path.join(self.work_dir, d), exist_ok=True)
     ui = os.path.join(self.work_dir, 'ui', 'ui_car.json')
     if not os.path.isfile(ui):
@@ -363,20 +369,50 @@ class CarProject:
     """Copies the working folder to `dest` (merging into an existing car
     folder without deleting anything), writes the model there, and makes
     `dest` the working folder."""
-    dest = os.path.normpath(dest)
-    if model_file:
-      self.model_file = model_file
-    if os.path.normcase(dest) != os.path.normcase(self.work_dir):
+    dest = os.path.abspath(dest)
+    from pathlib import Path
+    from . import acdfile
+    from .cardata import CarData
+    from .acdata import decode_text
+    if Path(self.work_dir).resolve() in Path(dest).resolve().parents:
+      raise ValueError('Choose a destination outside the source car folder.')
+    target_acd = Path(dest) / 'data.acd'
+    source = CarData(self.work_dir)
+    output = model_file or self.model_file
+    packed_copy = None
+    if target_acd.is_file():
+      expected = lods_model(dest)
+      if expected and output.lower() != expected.lower():
+        raise ValueError(f'Packed LOD_0 uses {expected}. Keep this file name or unpack first.')
+    elif source.packed and not (Path(dest) / 'data' / 'car.ini').exists():
+      if source.error:
+        raise ValueError(source.error)
+      files = dict(source.files)
+      if 'lods.ini' in files:
+        text, enc = decode_text(files['lods.ini'])
+        doc = IniDoc(text)
+        doc.set('LOD_0', 'FILE', output)
+        files['lods.ini'] = doc.text().encode(enc)
+      packed_copy = acdfile.write_bytes(files, acdfile.new_crypt_key(target_acd))
+    self.model_file = output
+    if Path(dest).resolve() != Path(self.work_dir).resolve():
       os.makedirs(dest, exist_ok=True)
       for root, dirs, files in os.walk(self.work_dir):
         rel = os.path.relpath(root, self.work_dir)
+        if rel == '.' and (source.packed or target_acd.exists()):
+          dirs[:] = [d for d in dirs if d.lower() != 'data']
         target = os.path.join(dest, rel) if rel != '.' else dest
         os.makedirs(target, exist_ok=True)
         for f in files:
           s = os.path.join(root, f)
           d = os.path.join(target, f)
-          if f.lower().endswith('.kn5') and f != self.model_file:
+          if rel == '.' and f.lower() == 'data.acd':
             continue
+          if f.lower().endswith('.kn5'):
+            # The main model is written below, after backing up the destination.
+            if (packed_copy is None or os.path.exists(d) or
+                f.lower() in (self.model_file.lower(), (lods_model(self.work_dir) or '').lower())):
+              continue
           if os.path.exists(d) and rel in ('ui', 'skins', 'extension') or \
               (os.path.exists(d) and rel.startswith('skins')):
             continue          # keep the existing car's UI, skins, CSP config
@@ -385,6 +421,9 @@ class CarProject:
           if os.path.exists(d) and rel == 'data' and f == 'lods.ini':
             continue          # updated below, keeping its other sections
           shutil.copy2(s, d)
+      if packed_copy is not None:
+        with target_acd.open('xb') as fp:
+          fp.write(packed_copy)
       if before_write is not None:
         before_write(os.path.join(dest, self.model_file))
       old = self.work_dir

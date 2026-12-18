@@ -82,6 +82,46 @@ def make_mesh_node(name, pos, nrm, uv, idx, material_index, transparent=False):
   )
 
 
+def psd_image(data, target=''):
+  """Decode Photoshop's merged image, retaining RGB even at zero alpha."""
+  import io
+  import struct
+  from PIL import Image
+  try:
+    if data[:6]==b'8BPS\x00\x01' and data[22:26]==b'\x00\x10\x00\x03':
+      channels,h,w = struct.unpack_from('>HII',data,12)
+      offset = 26
+      for _ in range(3):
+        offset += 4+struct.unpack_from('>I',data,offset)[0]
+      if channels not in (3,4) or not 0<w*h<=64*1024**2 or data[offset:offset+2]!=b'\0\0':
+        raise ValueError('unsupported 16-bit composite')
+      planes = np.frombuffer(data,dtype='>u2',count=channels*h*w,offset=offset+2)
+      rgba = Image.fromarray((planes.reshape(channels,h,w).transpose(1,2,0)>>8).astype('uint8')).convert('RGBA')
+    else:
+      with Image.open(io.BytesIO(data), formats=['PSD']) as image:
+        if not image.tile or int.from_bytes(data[12:14], 'big') > len(image.getbands()):
+          raise ValueError('unsupported channel count or image compression')
+        rgba = image.convert('RGBA')
+    out = io.BytesIO()
+    fmt = {'.dds':'DDS', '.tga':'TGA'}.get(os.path.splitext(target)[1].lower(), 'PNG')
+    rgba.save(out, fmt)
+    return out.getvalue()
+  except (OSError, ValueError, SyntaxError, KeyError, IndexError, NotImplementedError,
+          struct.error, Image.DecompressionBombError) as exc:
+    raise ValueError('Unreadable PSD. Save an 8-bit RGB composite with Maximize Compatibility '
+                     'and at most one alpha channel.') from exc
+
+
+def psd_name(name, occupied, suffix='psd'):
+  stem = os.path.splitext(name)[0]
+  candidate = stem + '.png'
+  i = 1
+  while candidate.lower() in occupied:
+    candidate = f'{stem}_{suffix}_{i}.png'
+    i += 1
+  return candidate
+
+
 def _texture_bytes(t):
   if t.data:
     return t.data
@@ -143,7 +183,7 @@ def diffuse_colour(model, material):
   # Older FBX imports used one DXT1/5 block. The colour picker writes
   # lossless RGBA under its own suffix. Never infer this from a name alone.
   legacy = name.lower().endswith('_color.dds') and len(tex.data) in (136, 144)
-  edited = name.lower().endswith('_sdk_color.dds') and len(tex.data) == 192
+  edited = name.lower().endswith(('_sdk_color.dds','_blend_color.dds')) and len(tex.data) == 192
   if not (legacy or edited):
     return None
   try:
@@ -156,17 +196,61 @@ def diffuse_colour(model, material):
     return None
 
 
-def set_diffuse_colour(model, material, rgba):
+def masked_sample_rgb(model, material):
+  """Recognise an SDK colour with uniform RGB but a separate alpha mask."""
+  from .dds import open_texture
+  from PIL import Image
+  name = material.texture('txDiffuse') or ''
+  if not name.lower().endswith('_sdk_color.dds'):
+    return None
+  tex = model.texture(name)
+  if tex is None:
+    return None
+  try:
+    with open_texture(tex.data) as image:
+      if (image.format != 'DDS' or image.mode != 'RGBA'
+          or len(tex.data) != 128 + 4 * image.width * image.height):
+        return None
+      rgb = image.getextrema()[:3]
+      if all(lo == hi for lo, hi in rgb):
+        return tuple(lo for lo, hi in rgb)
+  except (OSError, ValueError, NotImplementedError, Image.DecompressionBombError):
+    return None
+
+
+def sample_alpha(model, material, skin_path=None):
+  """Return the flat alpha default and optional per-pixel coverage mask."""
+  from .dds import open_texture
+  from PIL import Image
+  name = material.texture('txDiffuse')
+  tex = model.texture(name) if name else None
+  if not skin_path and not tex:
+    return 255, None
+  with (Image.open(skin_path) if skin_path else open_texture(tex.data)) as image:
+    if 'A' in image.getbands():
+      alpha = image.getchannel('A')
+    elif 'transparency' in image.info:
+      alpha = image.convert('RGBA').getchannel('A')
+    else:
+      return 255, None
+    low, high = alpha.getextrema()
+    return (low, None) if low == high else (255, alpha)
+
+
+def set_diffuse_colour(model, material, rgba, *, fresh=False, mask=None):
   """Keep the original FBX texture intact and store the edit as an extra DDS."""
   import io
   from PIL import Image
-  if diffuse_colour(model, material) is None:
-    raise ValueError('This material has a custom diffuse texture.')
+  if not fresh and diffuse_colour(model, material) is None:
+    if masked_sample_rgb(model, material) is None:
+      raise ValueError('This material has a custom diffuse texture.')
+    if mask is None:
+      _, mask = sample_alpha(model, material)
   name = material.texture('txDiffuse') or ''
   shared = any(s.texture.lower() == name.lower()
                for m in model.materials for s in m.samplers
                if m is not material or s.name != 'txDiffuse')
-  if shared or not name.lower().endswith('_sdk_color.dds'):
+  if fresh or shared or not name.lower().endswith('_sdk_color.dds'):
     stem = _safe_name(material.name)
     name = f'{stem}_sdk_color.dds'
     i = 1
@@ -174,7 +258,10 @@ def set_diffuse_colour(model, material, rgba):
       i += 1
       name = f'{stem}_{i}_sdk_color.dds'
   buf = io.BytesIO()
-  Image.new('RGBA', (4, 4), rgba).save(buf, 'DDS')
+  image = Image.new('RGBA', mask.size if mask is not None else (4, 4), rgba)
+  if mask is not None:
+    image.putalpha(mask if rgba[3] == 255 else mask.point(lambda a: round(a * rgba[3] / 255)))
+  image.save(buf, 'DDS')
   tex = model.texture(name)
   if tex is None:
     tex = kn5.Texture(name, buf.getvalue())
@@ -360,28 +447,54 @@ def material_from_scene(sm, model):
   return m, note
 
 
-def scene_to_kn5(scene: Scene, root_name=None) -> tuple[kn5.KN5, list]:
+def scene_to_kn5(scene: Scene, root_name=None, *, keep_textures=()) -> tuple[kn5.KN5, list]:
   """Returns (model, notes). Notes are human-readable remarks."""
   notes = []
   model = kn5.KN5(version=KN5_VERSION)
 
   # Textures
   tex_names = {}
+  occupied = {t.name.lower() for t in scene.textures}
   report = {'no_material': [], 'missing_textures': {}, 'placeholders': []}
   missing = set()
   for st in scene.textures:
     data = _texture_bytes(st)
+    name = st.name
+    if data and (name.lower().endswith('.psd') or data.startswith(b'8BPS')):
+      try:
+        data = psd_image(data)
+        name = psd_name(st.name, occupied)
+        occupied.add(name.lower())
+        notes.append(f'{st.name} imported as {name} (Photoshop composite).')
+      except ValueError as exc:
+        notes.append(f'{st.name}: {exc}')
+        data = None
+    if data and name.lower().endswith(('.webp','.tif','.tiff')):
+      import io
+      from .dds import open_texture
+      try:
+        with open_texture(data) as image:
+          buf = io.BytesIO()
+          image.convert('RGBA').save(buf,'PNG',compress_level=2)
+        name = psd_name(name,occupied,'image')
+        occupied.add(name.lower())
+        data = buf.getvalue()
+        notes.append(f'{st.name} imported as {name}.')
+      except (OSError,ValueError,NotImplementedError):
+        data = None
     if data is None:
       # Placeholder with the same name: the game loads, and the checker
       # shows where the real texture belongs. Replace it in Textures.
       missing.add(st.name)
       report['placeholders'].append(st.name)
       data = checker_dds()
-    model.textures.append(kn5.Texture(st.name, data))
-    tex_names[id(st)] = st.name
+    model.textures.append(kn5.Texture(name, data))
+    tex_names[st.name.lower()] = name
 
   # Materials
   mat_index = {}
+  from .material_transfer import Transfer
+  transfer = Transfer(model,tex_names,missing,notes,report)
 
   def material_index(sm):
     key = id(sm) if sm is not None else None
@@ -395,6 +508,8 @@ def scene_to_kn5(scene: Scene, root_name=None) -> tuple[kn5.KN5, list]:
       if model.texture(tex_name) is None:
         model.textures.append(kn5.Texture(tex_name, checker_dds()))
       m.set_texture('txDiffuse', tex_name)
+    elif sm.blender:
+      m = transfer.material(sm)
     else:
       m, note = material_from_scene(sm, model)
       if note:
@@ -413,7 +528,12 @@ def scene_to_kn5(scene: Scene, root_name=None) -> tuple[kn5.KN5, list]:
       mi = material_index(sm.material)
       mat = model.materials[mi]
       base = obj.name if len(meshes) == 1 else f'{obj.name}_SUB{i}'
-      parts = split_for_limit(sm.positions, sm.normals, sm.uvs, sm.indices)
+      uv = sm.uvs
+      if sm.material and sm.material.uv_transform:
+        a,b,c,d,tx,ty = sm.material.uv_transform
+        x,y = uv[:,0],1.-uv[:,1]
+        uv = np.column_stack((a*x+b*y+tx,1.-(c*x+d*y+ty))).astype(np.float32)
+      parts = split_for_limit(sm.positions, sm.normals, uv, sm.indices)
       if len(parts) > 1:
         notes.append(f'{base}: split into {len(parts)} parts '
                      f'(over {kn5.MAX_VERTICES} vertices).')
@@ -436,9 +556,16 @@ def scene_to_kn5(scene: Scene, root_name=None) -> tuple[kn5.KN5, list]:
     model.materials.append(kn5.Material('DEFAULT'))
   for m in model.materials:
     for smp in m.samplers:
-      if smp.texture in missing:
+      smp.texture = tex_names.get(smp.texture.lower(), smp.texture)
+      if smp.texture in missing and m.name not in report['missing_textures'].get(smp.texture,[]):
         report['missing_textures'].setdefault(smp.texture, []).append(m.name)
   model.import_report = report
+  if scene.materials and all(m.blender for m in scene.materials):
+    # Packed channels and composed masks supersede their source images.
+    # Keep any source images explicitly assigned by saved project edits.
+    used = {s.texture.lower() for m in model.materials for s in m.samplers}
+    used.update(name.lower() for name in keep_textures)
+    model.textures = [t for t in model.textures if t.name.lower() in used]
   return model, notes
 
 
@@ -453,5 +580,5 @@ def report_lines(report):
                  f'They got the placeholder material {PLACEHOLDER_MATERIAL}.')
   for tex, mats in report['missing_textures'].items():
     lines.append(f'Texture {tex!r} was not found (used by '
-                 f'{", ".join(mats)}); a placeholder was embedded.')
+                 f'{", ".join(mats)}).')
   return lines

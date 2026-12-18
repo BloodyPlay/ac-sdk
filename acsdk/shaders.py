@@ -20,8 +20,11 @@ _FRESNEL = [
   ('fresnelEXP', 5.0, 'How fast reflection grows towards grazing angles.'),
   ('fresnelMaxLevel', 0.5, 'Maximum reflection strength.'),
 ]
-_MULTIMAP = _BASE + _FRESNEL + [
-  ('isAdditive', 0.0, '1 = additive reflections (car paint), 0 = blended.'),
+REFLECTION_SHADERS = ('ksPerPixelSimpleRefl', 'ksPerPixelReflection')
+_REFLECTIVE = _BASE + _FRESNEL + [
+  ('isAdditive', 0.0, '0 blends reflection into the surface. Additive reflection preserves texture alpha.'),
+]
+_MULTIMAP = _REFLECTIVE + [
   ('useDetail', 0.0, '1 = use txDetail.'),
   ('detailUVMultiplier', 1.0, 'Tiling of txDetail.'),
   ('sunSpecular', 1.5, 'Strength of the sharp sun reflection.'),
@@ -61,12 +64,12 @@ PRESETS = {
   'ksPerPixelReflection': {
     'hint': 'Diffuse with environment reflections.',
     'samplers': ['txDiffuse'],
-    'properties': _BASE + _FRESNEL,
+    'properties': _REFLECTIVE,
   },
   'ksPerPixelSimpleRefl': {
     'hint': 'Cheap reflection, often used for glass and chrome.',
     'samplers': ['txDiffuse'],
-    'properties': _BASE + _FRESNEL,
+    'properties': _REFLECTIVE,
   },
   'ksPerPixelMultiMap': {
     'hint': 'Main car shader: diffuse, normal, maps (spec/gloss/refl) '
@@ -149,11 +152,36 @@ PRESETS = {
   },
 }
 
+# CSP's published SDK shader pack, with sampler names from the compiled effects.
+_maps = ['txDiffuse', 'txNormal', 'txMaps', 'txDetail']
+_layers = ['txDiffuse', 'txMask'] + ['tx' + family + c for family in ('Detail', 'Normal') for c in 'RGBA']
+CSP_SAMPLERS = {
+  'ksPerPixelMultiMap_emissive': _maps + ['txEmissive'],
+  'ksPerPixelMultiMap_AT_emissive': _maps + ['txEmissive'],
+  'ksPerPixelMultiMap_NMDetail_emissive': _maps + ['txNormalDetail', 'txEmissive'],
+  'ksPerPixelAT_NM_emissive': ['txDiffuse', 'txNormal', 'txEmissive'],
+  'stPerPixelMultiMap_specular': _maps + ['txSpecular', 'txStickers'],
+  'stPerPixelMultiMap_specular_damage_dirt': _maps + ['txDamage', 'txDust', 'txDamageMask',
+                                                      'txSpecular', 'txStickers'],
+  'stPerPixelNM_UVflow': ['txDiffuse', 'txNormal', 'txDetailNM'],
+  'smSticker': _maps + ['txReflectionColor'],
+  'ksMultilayer_fresnel_nm4': _layers,
+  'ksMultilayer_objsp_nm4': _layers,
+}
+for _name, _slots in CSP_SAMPLERS.items():
+  _props = _MULTIMAP if 'txMaps' in _slots else _REFLECTIVE
+  if 'txMask' in _slots:
+    _props = _REFLECTIVE + [('mult'+c, 1., 'Layer tiling.') for c in 'RGBA']
+  if 'txEmissive' in _slots:
+    _props = _props + [('emSkipDiffuseMap', 0., 'Use the emissive mask alone.')]
+  PRESETS[_name] = dict(hint='CSP SDK shader for AC Native.', samplers=_slots, properties=_props)
+
 # Samplers in a sensible order for the UI, beyond those of the presets
 KNOWN_SAMPLERS = [
   'txDiffuse', 'txNormal', 'txMaps', 'txDetail', 'txDetailNM', 'txDamage',
   'txDamageMask', 'txDust', 'txMask', 'txDetailR', 'txDetailG', 'txDetailB',
-  'txDetailA', 'txVariation', 'txBlur', 'txNormalBlur', 'txGlow',
+  'txDetailA', 'txVariation', 'txBlur', 'txNormalBlur', 'txGlow', 'txEmissive', 'txSpecular',
+  'txStickers', 'txReflectionColor', 'txNormalDetail', 'txNormalR', 'txNormalG', 'txNormalB', 'txNormalA',
 ]
 
 # Which scene texture role feeds which sampler
@@ -190,7 +218,7 @@ def apply_preset(material, shader, keep_values=True):
   material.properties = props
   if shader.endswith('Alpha') and material.blend == kn5.BLEND_OPAQUE:
     material.blend = kn5.BLEND_ALPHA
-  if '_AT' in shader or shader.endswith('AT'):
+  if '_AT' in shader or shader.endswith('AT') or shader.startswith('ksPerPixelAT_'):
     material.alpha_tested = True
   # Re-number sampler slots
   order = {n: i for i, n in enumerate(preset['samplers'])}

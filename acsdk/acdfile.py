@@ -16,7 +16,11 @@ def new_crypt_key(file, /) -> bytes:
     file = os.path.abspath(file)
     name = os.path.dirname(file)
     name = os.path.basename(name).lower()
-  name = name.encode()
+  return key_from_name(name)
+
+
+def key_from_name(name):
+  name = name.lower().encode()
   name_len = len(name)
   # 1
   parts = [sum(name)]
@@ -99,13 +103,15 @@ def read(fp, crypt_key: bytes) -> dict:
     key_len = fp.read(4)
     if not key_len:
       break
+    if len(key_len) != 4:
+      raise EOFError('Incomplete key length')
     key_len = int.from_bytes(key_len, byteorder='little')
     key = fp.read(key_len)
     if len(key) != key_len:
       raise EOFError('Unexpected EOF while reading key')
     key = key.decode('utf-8')
     value_len = fp.read(4)
-    if not value_len:
+    if len(value_len) != 4:
       raise EOFError('Unexpected EOF while reading value len')
     value_len = int.from_bytes(value_len, byteorder='little') * 4
     value = fp.read(value_len)

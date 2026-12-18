@@ -201,8 +201,10 @@ class WheelWindow(QtWidgets.QDialog):
 
   # Loading -----------------------------------------------------------------
   def set_folder(self, data_dir, title=''):
+    import os
     self.setup = wheelsetup.WheelSetup(data_dir)
-    self.folder.setText(data_dir)
+    self.folder.setText(os.path.join(os.path.dirname(data_dir), 'data.acd')
+                        if self.setup.packed else data_dir)
     if title:
       self.setWindowTitle(f'Wheel placement — {title}')
     self._fill()
@@ -224,6 +226,8 @@ class WheelWindow(QtWidgets.QDialog):
           row.set_value(ws.outward('WHEEL', key[1]))
         else:
           row.set_value(ws.get(key))
+        if ws.packed:
+          row.setEnabled(False)
       if ok:
         w = {c: ws.outward('WHEEL', c) for c in CORNERS}
         s = {c: ws.outward('SUSP', c) for c in CORNERS}
@@ -239,9 +243,10 @@ class WheelWindow(QtWidgets.QDialog):
     if ws is None:
       return
     missing = ws.missing_files()
-    if not ws.ok:
-      self.state.setText('No suspensions.ini in the data folder. If the car '
-                         'only has data.acd, unpack it first (Car data).')
+    if ws.packed:
+      self.state.setText('data.acd - Read-only' if ws.ok else 'Cannot load suspensions.ini from data.acd')
+    elif not ws.ok:
+      self.state.setText('No suspensions.ini in the data folder.')
     elif missing:
       self.state.setText(f'Missing: {", ".join(missing)}')
     elif ws.dirty:

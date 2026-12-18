@@ -50,6 +50,11 @@ MEANINGS = {
   'diffuseMult': 'Diffuse texture tiling',
   'normalMult': 'Normal map tiling',
   'glowMult': 'Glow strength (hot brakes)',
+  'emSkipDiffuseMap': 'Ignore diffuse colour for emissive areas',
+  'multR': 'Red layer tiling',
+  'multG': 'Green layer tiling',
+  'multB': 'Blue layer tiling',
+  'multA': 'Alpha layer tiling',
 }
 
 _EXP_MIN, _EXP_RANGE = 2.0, 200.0

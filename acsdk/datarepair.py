@@ -198,7 +198,7 @@ def _fit_colliders(folder, files, changes, log, lo, hi, offset):
   return None
 
 
-def _apply(data, changes, collider=None):
+def _apply(data, changes, collider=None, *, retire=()):
   """Back up the complete data directory once, then replace changed files only."""
   data.mkdir(exist_ok=True)
   backup = Path(tempfile.mkdtemp(prefix='data_backup_sdk_', dir=data.parent))
@@ -216,6 +216,10 @@ def _apply(data, changes, collider=None):
     try:
       for name in changes:
         os.replace(stage / name, data / name)
+        written.append(name)
+      # Obsolete controllers stay in the backup, outside the active data set.
+      for name in retire:
+        os.replace(data / name, stage / name)
         written.append(name)
       if collider:
         os.replace(stage / 'collider.kn5', target)

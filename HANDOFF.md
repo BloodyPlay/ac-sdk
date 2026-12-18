@@ -115,7 +115,7 @@ moppius/blender-assetto-corsa-tools (Python writer).
 
 ## UI: next steps
 
-- Undo/redo (QUndoStack around panel edits).
+- Extend model undo/redo to separate on-disk editing windows if required.
 - Click-to-select in the viewport (colour-id picking pass).
 - Car skin preview (load textures from a skins/ folder like kn5_viewer).
 - Texture conversion to DDS with mipmaps on add/export.
@@ -125,7 +125,6 @@ moppius/blender-assetto-corsa-tools (Python writer).
 
 - ksEditor's own persistence `.ini` is not read (format not documented here).
 - Skinned FBX meshes are imported as static meshes (no bones yet).
-- Texture conversion PNG/TGA -> DDS (with mipmaps) on export: not done.
 - In `box_embedded_texture_fragmented.fbx` the embedded PNG is imported but
   the viewer does not show it; check the material -> texture link.
 
@@ -227,3 +226,163 @@ moppius/blender-assetto-corsa-tools (Python writer).
     strong ambient, sky sheen, AC glass); Issues warns about light glass.
   Not yet confirmed in game: hand fitting, inside-out fix, glass. Open
   items are listed in AGENTS.md.
+
+- 2026-12-14 (Codex, reviewed by Claude): Edit > Undo / Redo (Ctrl+Z /
+  Ctrl+Y), 60 steps for model edits including material changes, textures,
+  nodes, car structure, inside-out fixes and automatic export repairs.
+  ui/history.py tracks replaced fields. Geometry edits must replace arrays
+  rather than writing in place. Opening or reimporting resets history.
+  Undo changes the in-memory model only. It never rewrites saved files.
+  Windows pytest: 124 passed, 4 skipped (ASSIMP_FBX_DIR unavailable).
+  Tested keyboard events and KN5 round trips on synthetic models.
+
+- 2026-12-14 (Codex, reviewed by Claude): File > Export KN5 can convert
+  PNG/TGA/BMP/JPEG to DXT1/5 with mipmaps, remapping samplers on a copy.
+  Car > Lights, CSP and animations opens a separate preview. Supports
+  lights.ini, turn/reverse emissives and direct numeric CSP overrides,
+  local hinge animation and KSANIM tracks. No CSP runtime, external
+  includes or automatic animation triggers. Each Save button writes
+  its own file after confirmation and backs up the old one.
+  Windows pytest: 131 passed, 4 skipped without ASSIMP_FBX_DIR.
+  Checked OpenGL frame changes on synthetic door geometry. In-game
+  checks on real assets are still pending.
+- 2026-12-14 (Codex): Corrected door names to car_door_L/R.ksanim.
+  Animation can apply a legacy door_l/r.ksanim without resampling or deleting it.
+  Save and Save As show elapsed time and active stage while background jobs
+  handle model checks, backups and writes. Windows pytest 133 passed, 4 skipped
+  (ASSIMP_FBX_DIR missing). Tested a 274 MB copy of the SL, including
+  byte-identical door migration. Custom Showroom playback still unverified.
+- 2026-12-14 (Codex): View > Drift track and reflections reads the local
+  drift.kn5 in a background job, positions the scene at AC_PIT_0, renders
+  a six-face GL reflection map and receives the car shadow. Physics tyre
+  overlays now start hidden. Tuned game shading against four daytime SL
+  screenshots. A hood sample was RGB 204/75/83 vs 201/74/85 in game.
+  This is a static approximation without Pure/CSP runtime post-processing.
+  Added the supplied application icon and Windows taskbar identity.
+  Verified four OpenGL views of the installed SL, 136 passed, 4 skipped
+  (no ASSIMP_FBX_DIR). No game files written.
+
+- 2026-12-14. F6 toggles the main viewport Showroom panel. Lights reads
+  unpacked lights.ini and local CSP emissives. Low beam uses LIGHT_n,
+  Rear lights uses BRAKE_n OFF_COLOR on shared stops, and High beam
+  uses EMISSIVE_HIGHBEAM_n. Without a high assignment the viewport
+  boosts front lamps only. Road beams are approximate. Motion scrubs
+  and plays car KSANIMs, with steering/driver preview. View adds orbit,
+  presets, exposure and FOV. Preview uses per-range uniforms and VBO
+  updates without editing KN5. Verified on the SL with Drift and on a
+  shared-material fixture. 139 tests passed, 4 skipped (ASSIMP_FBX_DIR).
+  No game files written. CSP includes and expressions remain unsupported.
+
+- 2026-12-14. CarData reads active data.acd in memory before loose data,
+  reusing the existing ACD reader and KN5 name fallback. Packed preview
+  covers driver, wheel layout, lights, LOD selection, reference checks,
+  Ctrl+D and Wheel placement. Packed data is read-only. Save As keeps
+  destination archives or keys a new copy to its destination folder.
+  Claude Code reviewed archive handling. Glass now resolves solid texels
+  before translucent layers. Verified on the SL and a two-layer GL test.
+  Retested 15 other cars, 14 rendered with wheel layout and steering
+  (12 packed). S15 KN5 failed texture reading. 145 passed, 4 skipped
+  (ASSIMP_FBX_DIR unavailable). No writes to game files.
+
+- 2026-12-14. KN5 reader retries short empty texture slots only after
+  ambiguous zero flags and a failed normal parse. Writer preserves slots.
+  S15 rendered in the main editor, 99 textures, 61 materials, 219 meshes,
+  5 of 8 car clips matched. Byte-identical round trip in memory on S15
+  and ten stock cars. 148 passed, 4 skipped (ASSIMP_FBX_DIR unavailable).
+
+- 2026-12-14. Car > Auto-fix on import defaults to On and remembers Off.
+  Opening KN5 and importing or re-importing FBX checks surface orientation
+  before display. Accepting the warning records one undoable command.
+  Keep original or a failed GL check leaves geometry intact. The manual
+  action remains available. Tested the check on the SL in memory and
+  ran the suite (149 passed, 4 skipped without ASSIMP_FBX_DIR).
+
+## Material inspection (F7)
+- Car menu and selection/material panels open ui/inspector.py. inspection.py
+  contains 11 recipes and Glass, Transparency and Lights heuristics. Presets
+  preserve custom bitmaps by default. Per-mesh edits split shared materials.
+- White rear light suggestions require four wheel pivots and a unique native
+  mesh match. Check plate and reverse assignments manually. Direct CSP rules
+  are considered, external includes are not expanded. Packed data is read-only.
+  Lamp edits preview in F6, use undo history and save with backup on Ctrl+S.
+- 156 passed, 4 skipped without ASSIMP_FBX_DIR. Scanned 16 cars including the
+  SL and S15, cycled presets and round-tripped KN5 in memory. No game writes.
+
+## Diffuse sample button
+Material properties can now create a fresh solid *_sdk_color.dds from the
+colour picker even when txDiffuse uses a bitmap. Other slots and the old
+texture are preserved. Tested cancel, undo/redo and KN5 save/reload.
+
+## Diffuse alpha inheritance
+Change diffuse color to sample reads the active skin or embedded txDiffuse.
+Uniform alpha initializes the picker, missing alpha defaults to 255. Variable
+alpha stays at source resolution and picker opacity scales the mask. Generated
+masked DDS files are bitmaps. Use the sample button again to recolour them.
+
+## Edit color
+Edit color next to the sample button reopens flat and masked SDK diffuse
+colours after KN5 reload. Only uniform RGB is editable. Alpha is preserved
+at default opacity. Shared textures split on edit. Skin overrides stay locked.
+
+## Preview environments and PSD import
+Toolbar Environment switches Showroom, installed Drift and Sky. Neutral
+studio illumination, floor and panels are procedural. The game preview
+uses shader-aware sampler and reflection selection, revised sky bounce,
+highlight compression and tinted glass. This is an approximation. No
+car material edits are required. Compared rear views with one camera.
+Add/Replace textures and FBX import read compatible 8-bit PSD composites
+with Pillow. Added PSDs become PNG, DDS replacement keeps its slot and
+uses lossless RGBA DDS. Source files are untouched. No layer editing.
+Tests 169 passed, 4 skipped without ASSIMP_FBX_DIR.
+
+## KN5 transparency review
+The Mercedes model exported three times byte-for-byte unchanged without DDS
+conversion. DDS conversion changed ChromeBMP.jpg to DDS on the first pass
+and subsequent outputs matched. The embedded red lens remained unchanged.
+Game-like preview now uses the mesh transparent flag and keeps file order
+for the transparent pass. Other shading retains the solid texel prepass.
+Manual blend changes sync mesh flags. Save/export preserve existing flags.
+F7 Transparency and export warnings flag possible solid inserts submitted
+after overlapping translucent SDK colours. Fix selected isolates the mesh,
+keeps texture and shader and switches it to the opaque pass. Check skins
+manually. This is a bounds heuristic, not a full CM renderer simulation.
+Three round trips for an in-memory copy retained the correction, lens
+material, geometry and textures. 172 tests passed, 4 skipped without FBX
+fixtures. The white highlight in CM was not independently reproduced.
+
+## Reflective glass and F7
+The insert fix moves solid internals to the opaque pass. It leaves the
+cover alone. The stock ksPerPixelSimpleRefl and ksPerPixelReflection
+shaders blend alpha towards 1 by the Fresnel factor unless isAdditive is
+nonzero. Game shading now uses that coverage with straight-alpha blending.
+Absent isAdditive defaults to zero. Daylight colour, exposure and CSP
+overrides remain approximations. No automatic changes on load or export.
+
+F7 shows the head-on estimate for highly reflective, uniform-alpha glass
+using the embedded texture. Check skins separately. The Fresnel fix lowers
+only fresnelC to 0.06 for the selected mesh and splits shared materials.
+The separate clear-glass action replaces the diffuse colour.
+
+Verified a byte-identical replay of both insert edits, then tested the
+optional glass fixes in the editor with undo, redo and two in-memory KN5
+round trips. Car files unchanged. Rendered the sample car and 15 other
+cars. All 181 tests passed including the four Assimp FBX fixtures and an
+OpenGL transmission test. Compared to the user's Drift screenshot only.
+
+## Custom Showroom viewport, 2026-12-15
+
+The optional Windows x86 host in acsdk/cm runs DarkKn5ObjectRenderer from a
+local Content Manager. See README for setup. custom_showroom.py builds the
+host and writes a private snapshot including the current skin. ui/cm_view.py
+uses shared pixels and one outstanding request. Camera, picking, property
+and texture overrides, lights and poses update without saving. Structural
+changes reload the private copy. CM refines static frames with 40 samples.
+Preview only. No changes to the KN5 writer, car data or F7 material rules.
+
+Tested with CM 0.8.2895.40668, AcTools.Render 1.0.0.9471. The light lens
+appearance from CM is reproducible with its own renderer. Track lighting,
+CSP and CM profiles can differ. The other three environments and secondary
+editing windows retain the SDK renderer. Set ACSDK_TEST_CM to a local car
+KN5 to exercise the Direct3D smoke test. 187 pytest tests passed with that
+test and the four FBX fixtures. Checked orbit on 15 other cars, plus picking,
+lights, material edits and door animation on the Mercedes.

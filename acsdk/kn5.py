@@ -31,6 +31,9 @@ byte for byte. Layout (all little-endian, strings are int32 length + bytes):
 from __future__ import annotations
 
 import io
+import os
+import secrets
+import stat
 import struct
 from dataclasses import dataclass, field
 
@@ -59,7 +62,7 @@ BLEND_ALPHA_TO_COVERAGE = 2
 BLEND_NAMES = {0: 'Opaque', 1: 'Alpha blend', 2: 'Alpha to coverage'}
 
 # Depth modes
-DEPTH_NAMES = {0: 'Normal', 1: 'No depth test', 2: 'Depth off (no write)'}
+DEPTH_NAMES = {0: 'Normal', 1: 'Depth test, no write', 2: 'Depth off (no test or write)'}
 
 
 class KN5Error(Exception):
@@ -186,6 +189,7 @@ class KN5:
   textures: list = field(default_factory=list)
   materials: list = field(default_factory=list)
   root: Node | None = None
+  empty_texture_slots: tuple = ()  # short zero entries, excluded from texture editing
 
   def texture(self, name):
     low = name.lower()
@@ -248,12 +252,29 @@ def read(path_or_bytes) -> KN5:
   r = _In(data)
   if bytes(r.take(6)) != MAGIC:
     raise KN5Error('Not a KN5 model.')
+  # A zero can be a full inactive texture or a four-byte empty slot.
+  # Prefer the original layout. Only retry after seeing an ambiguous zero.
+  zero_slots = []
+  try:
+    return _read_body(r, zero_slots, short=False)
+  except KN5Error:
+    if not zero_slots:
+      raise
+    r.p = len(MAGIC)
+    return _read_body(r, [], short=True)
+
+
+def _read_body(r, zero_slots, short):
   k = KN5()
   k.version = r.i32()
   if k.version > 5:
     k.extra = r.i32()
-  for _ in range(r.i32()):
+  for slot in range(r.i32()):
     active = r.i32()
+    if active == 0:
+      zero_slots.append(slot)
+      if short:
+        continue
     name = r.string()
     size = r.i32()
     k.textures.append(Texture(name, bytes(r.take(size)), active))
@@ -272,6 +293,10 @@ def read(path_or_bytes) -> KN5:
       m.samplers.append(Sampler(r.string(), r.i32(), r.string()))
     k.materials.append(m)
   k.root = _read_node(r)
+  if short:
+    if r.p != len(r.b):
+      raise KN5Error('Unexpected trailing data after model with empty texture slots')
+    k.empty_texture_slots = tuple(zero_slots)
   return k
 
 
@@ -337,14 +362,89 @@ class _Out:
 
 
 def write(k: KN5, path_or_fp=None) -> bytes | None:
+  """Returns bytes, writes to a file object, or atomically replaces a path.
+
+  File objects still receive the whole model in one write, so a failed
+  model leaves them untouched. Paths are streamed to a sibling temp file
+  that replaces the target only after a complete write.
+  """
+  if path_or_fp is not None and not hasattr(path_or_fp, 'write'):
+    _write_path(k, path_or_fp)
+    return None
   buf = io.BytesIO()
-  w = _Out(buf)
+  write_stream(k, buf)
+  data = buf.getvalue()
+  if path_or_fp is None:
+    return data
+  path_or_fp.write(data)
+  return None
+
+
+def _write_path(k, path):
+  path = os.fsdecode(os.fspath(path))
+  if os.path.islink(path):
+    path = os.path.realpath(path)  # write through links as open() did
+  folder, name = os.path.split(os.path.abspath(path))
+  try:
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+  except FileNotFoundError:
+    mode = None
+  # O_EXCL makes the name ours. The OS applies the umask to new files; an
+  # existing target's bits never widen while the temp holds partial data.
+  create = 0o666 if mode is None else (mode | stat.S_IWUSR) & 0o777
+  flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+           | getattr(os, 'O_CLOEXEC', 0))
+  for _ in range(100):
+    tmp = os.path.join(folder, f'.{name}.{secrets.token_hex(6)}.tmp')
+    try:
+      fd = os.open(tmp, flags, create)
+      break
+    except FileExistsError:
+      continue
+  else:
+    raise FileExistsError(f'Could not create a temporary file next to {path}')
+  try:
+    try:
+      fp = os.fdopen(fd, 'wb', buffering=1 << 20)
+    except BaseException:
+      os.close(fd)
+      raise
+    with fp:
+      write_stream(k, fp)
+      fp.flush()
+      os.fsync(fp.fileno())
+    if mode is not None:
+      os.chmod(tmp, mode)
+    os.replace(tmp, path)
+  except BaseException:
+    try:
+      os.chmod(tmp, stat.S_IREAD | stat.S_IWRITE)  # Windows cannot unlink read-only files
+    except OSError:
+      pass
+    try:
+      os.unlink(tmp)
+    except OSError:
+      pass
+    raise
+
+
+def write_stream(k: KN5, fp):
+  """Stream to a private scratch file. On error the caller must discard partial output."""
+  w = _Out(fp)
   w.raw(MAGIC)
   w.i32(k.version)
   if k.version > 5:
     w.i32(k.extra)
-  w.i32(len(k.textures))
-  for t in k.textures:
+  total = len(k.textures) + len(k.empty_texture_slots)
+  w.i32(total)
+  holes = set(k.empty_texture_slots)
+  textures = iter(k.textures)
+  for slot in range(total):
+    t = None if slot in holes else next(textures, None)
+    if t is None:
+      # Deleting textures can move trailing empty slots past the new end.
+      w.i32(0)
+      continue
     w.i32(t.active)
     w.string(t.name)
     w.i32(len(t.data))
@@ -369,15 +469,6 @@ def write(k: KN5, path_or_fp=None) -> bytes | None:
   if k.root is None:
     raise KN5Error('The model has no root node.')
   _write_node(w, k.root)
-  data = buf.getvalue()
-  if path_or_fp is None:
-    return data
-  if hasattr(path_or_fp, 'write'):
-    path_or_fp.write(data)
-  else:
-    with open(path_or_fp, 'wb') as fp:
-      fp.write(data)
-  return None
 
 
 def _write_node(w, n):

@@ -133,12 +133,69 @@ def test_fix_command_in_editor(monkeypatch):
   monkeypatch.setattr(editor, '_error', lambda *a: pytest.fail(str(a)))
   try:
     editor._set_model(_model(), 'x.kn5', 'kn5', set())
+    before = kn5.write(editor.model)
     assert editor.view.cull_back
     editor.fix_inside_out()
     assert 'Turned 6 surface' in shown[0]   # 6 faces, separate pieces and editor.dirty
     editor.fix_inside_out()
     assert 'Nothing to fix' in shown[1]
+    after = kn5.write(editor.model)
+    assert before != after
+    editor.a_undo.trigger()
+    assert kn5.write(editor.model) == before
+    editor.a_redo.trigger()
+    assert kn5.write(editor.model) == after
   finally:
     editor._set_dirty(False)
     editor.close()
+    app.processEvents()
+
+
+@needs_gl
+def test_import_orientation(tmp_path, monkeypatch):
+  pytest.importorskip('PySide6')
+  pytest.importorskip('OpenGL')
+  from acsdk.ui.editor import Editor, QtWidgets, QtCore, configure_opengl
+  if not QtWidgets.QApplication.instance():
+    configure_opengl()
+  app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+  settings = QtCore.QSettings(str(tmp_path / 'prefs.ini'), QtCore.QSettings.IniFormat)
+  monkeypatch.setattr(QtCore, 'QSettings', lambda *args: settings)
+  e = Editor()
+  prompts = []
+  def respond(box):
+    prompts.append(box.text())
+    if len(prompts) == 1:
+      box.defaultButton().click()
+    return 0
+  monkeypatch.setattr(QtWidgets.QMessageBox, 'exec', respond)
+  try:
+    assert e.a_auto_orient.isChecked() and 'On' in e.a_auto_orient.text()
+    original = kn5.write(_model())
+    e._import_model(_model(), 'x.kn5', 'kn5', set())
+    fixed = kn5.write(e.model)
+    assert len(prompts) == 1 and '6' in prompts[0] and 'normal' in prompts[0]
+    assert e.dirty and fixed != original
+    e.a_undo.trigger()
+    assert not e.dirty and kn5.write(e.model) == original
+    e.a_redo.trigger()
+    assert kn5.write(e.model) == fixed
+    e._import_model(kn5.read(fixed), 'ok.kn5', 'kn5', set())
+    assert len(prompts) == 1 and not e.dirty
+    e._import_model(_model(), 'x.fbx', 'fbx', set())
+    assert len(prompts) == 2 and kn5.write(e.model) == original and not e.dirty
+    e.a_auto_orient.trigger()
+    assert 'Off' in e.a_auto_orient.text() and not settings.value('auto_orient', True, type=bool)
+    e._import_model(_model(), 'x.fbx', 'fbx', set(), keep_camera=True)
+    assert len(prompts) == 2 and kn5.write(e.model) == original
+    e.a_auto_orient.trigger()
+    def fail(*args):
+      raise RuntimeError('No GL')
+    monkeypatch.setattr(orient, 'offscreen_render', fail)
+    e._import_model(_model(), 'bad.kn5', 'kn5', set())
+    assert kn5.write(e.model) == original and not e.dirty
+    assert any('No GL' in msg for _, msg, _ in e.import_notes)
+  finally:
+    e._set_dirty(False)
+    e.close()
     app.processEvents()
