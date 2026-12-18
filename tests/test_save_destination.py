@@ -112,3 +112,22 @@ def test_failed_final_rename_restores_lod(tmp_path,model,monkeypatch):
     car.save_to(str(dest),model,'new.kn5',before_write=repair)
   assert not (dest/'data/lods.ini').exists()
   assert car.model_file=='original.kn5' and not (dest/'new.kn5').exists()
+
+
+def test_interrupted_backup_is_not_reused(tmp_path,model,monkeypatch):
+  car = carfolder.CarProject('original',str(tmp_path/'original'),saved=True)
+  car.make_structure()
+  kn5.write(model,car.model_path)
+  old = Path(car.model_path).read_bytes()
+  backup = Path(car.model_path+'.bak')
+  def fail(src,dst,*a,**kw):
+    dst.write(b'partial')
+    raise OSError('disk full')
+  with monkeypatch.context() as patch:
+    patch.setattr(carfolder.shutil,'copyfileobj',fail)
+    with pytest.raises(OSError):
+      car.write_model(model)
+  assert not backup.exists()
+  assert Path(car.model_path).read_bytes()==old
+  car.write_model(model)
+  assert backup.read_bytes()==old

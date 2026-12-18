@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import os
-import shutil
 import sys
 import threading
 import traceback
@@ -1478,18 +1477,18 @@ class Editor(QtWidgets.QMainWindow):
       if self.source_kind == 'fbx':
         if self.car is not None:
           self._prepare_car_output(car=True)
-          self._repair_data(self.car.model_path, car=True)
-          self._save_step('Writing car KN5', self.car.write_model, self.model)
+          with carfolder.protect_lods(self.car.work_dir):
+            self._repair_data(self.car.model_path, car=True)
+            self._save_step('Writing car KN5', self.car.write_model, self.model)
         self._save_fbx_settings()
         where = self.car.work_dir if self.car else self.source
         self.statusBar().showMessage(f'Saved to {where}', 8000)
       else:
         self._prepare_car_output()
-        self._repair_data(self.source)
-        bak = self.source + '.bak'
-        if not os.path.exists(bak):
-          self._save_step('Creating KN5 backup', shutil.copy2, self.source, bak)
-        self._save_step('Writing KN5', kn5.write, self.model, self.source)
+        self._save_step('Creating KN5 backup', carfolder.backup_original, self.source)
+        with carfolder.protect_lods(os.path.dirname(self.source)):
+          self._repair_data(self.source)
+          self._save_step('Writing KN5', kn5.write, self.model, self.source)
         self.statusBar().showMessage(
           f'Saved {os.path.basename(self.source)} (original kept as .bak)',
           6000)

@@ -175,7 +175,7 @@ def staged_export(model, path):
           dst.close()
           os.unlink(backup)
           raise
-    with _protect_lods(folder):
+    with protect_lods(folder):
       yield backup
       os.replace(stage.name, path)
   finally:
@@ -249,6 +249,17 @@ def default_ui_car(name):
   }
 
 
+def backup_original(path):
+  """Keep the first original only. A partial copy cannot become a backup."""
+  backup = str(path) + '.bak'
+  if os.path.islink(backup):
+    raise ValueError('Cannot safely use a linked backup file.')
+  if os.path.isfile(backup):
+    return
+  with open(path, 'rb') as src, atomic_file(backup, exclusive=True) as dst:
+    shutil.copyfileobj(src, dst)
+
+
 def write_lods(folder, model_file):
   """Creates or updates data/lods.ini so LOD_0 is `model_file`."""
   if os.path.isfile(os.path.join(folder, 'data.acd')):
@@ -260,8 +271,7 @@ def write_lods(folder, model_file):
     if doc.get('LOD_0', 'FILE') == model_file:
       return False
     doc.set('LOD_0', 'FILE', model_file)
-    if not os.path.exists(p + '.bak'):
-      shutil.copy2(p, p + '.bak')
+    backup_original(p)
     with atomic_file(p, mode='w', encoding=doc.encoding, newline='') as fp:
       fp.write(doc.text())
     return True
@@ -303,7 +313,7 @@ def copy_donor(donor, folder, overwrite=False):
 
 
 @contextmanager
-def _protect_lods(folder):
+def protect_lods(folder):
   """Repairs may create lods.ini before the final KN5 rename succeeds."""
   lod = Path(folder) / 'data/lods.ini'
   if lod.is_symlink() or lod.parent.is_symlink() or getattr(lod.parent,'is_junction',lambda:False)():
@@ -386,9 +396,8 @@ class CarProject:
 
   def write_model(self, model: kn5.KN5, backup=True):
     path = self.model_path
-    if backup and self.saved and os.path.isfile(path) and \
-        not os.path.exists(path + '.bak'):
-      shutil.copy2(path, path + '.bak')
+    if backup and self.saved and os.path.isfile(path):
+      backup_original(path)
     kn5.write(model, path)
     write_lods(self.work_dir, self.model_file)
     return path
@@ -436,10 +445,9 @@ class CarProject:
     with tempfile.TemporaryDirectory(dir=dest, prefix='.sdk-save-') as stage:
       ready = Path(stage) / output
       kn5.write(model, ready)
-      if os.path.isfile(path) and not os.path.exists(path + '.bak'):
-        with open(path, 'rb') as src, atomic_file(path + '.bak') as dst:
-          shutil.copyfileobj(src, dst)
-      with _protect_lods(dest):
+      if os.path.isfile(path):
+        backup_original(path)
+      with protect_lods(dest):
         if separate:
           self._merge_missing(dest, output, source.packed or target_acd.exists(),
                               packed_copy is not None)
@@ -449,7 +457,7 @@ class CarProject:
           target.make_structure(create_lods=False)
         os.replace(ready, path)
         if packed_copy is not None:
-          with atomic_file(target_acd) as fp:
+          with atomic_file(target_acd, exclusive=True) as fp:
             fp.write(packed_copy)
           target.make_structure(create_lods=False)
         else:
@@ -491,5 +499,5 @@ class CarProject:
         dst = out / name
         if dst.exists() or dst.is_symlink():
           continue
-        with (Path(folder)/name).open('rb') as src, atomic_file(dst) as fp:
+        with (Path(folder)/name).open('rb') as src, atomic_file(dst, exclusive=True) as fp:
           shutil.copyfileobj(src, fp)
