@@ -215,6 +215,8 @@ class Showroom(W.QFrame):
         'Test hidden geometry before shading. Most useful in dense interiors.')
     self.instancing = flag('instancing','Instance duplicate shadow casters',True,
         'Draw identical geometry with separate transforms in the shadow pass.')
+    self.quality_stats = note('')
+    quality.addWidget(self.quality_stats)
     quality.addWidget(button('Reset quality',self.reset_quality))
     quality.addStretch()
     self.show_native(editor.env_box.currentText()=='AC Native')

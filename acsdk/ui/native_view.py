@@ -304,6 +304,14 @@ class NativeView(CustomShowroom):
       lights.overlay.update()
     self.editor.showroom.hdri.reported(response)
     self.editor.showroom.config_controls(self.folder.config.controls)
+    usage = response.get('aoBytes',0)
+    stats = f'Screen shadows · {usage/1048576:.1f} MiB' if usage else 'Screen shadows off'
+    frames = response.get('aoFrames',0)
+    if frames:
+      stats += f' · {frames} frame' + ('s' if frames!=1 else '')
+    label = self.editor.showroom.quality_stats
+    if label.text()!=stats:
+      label.setText(stats)
     if self.diagnostics.get('msaa')!=response['msaa']:
       self.editor.showroom.msaa_actual.setText(f"Active MSAA · {response['msaa']}×")
     if self.diagnostics.get('msaa')==response['msaa'] and self.diagnostics.get('shaders') == response.get('shaders') and (

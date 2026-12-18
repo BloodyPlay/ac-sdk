@@ -474,6 +474,22 @@ def test_native_quality_switch_and_cache(model,tmp_path,monkeypatch):
 
 
 @d3d11
+def test_ao_targets_follow_quality(model,tmp_path):
+  req = dict(width=257,height=177,eye=[0,0,3],target=[0,0,0],selected=-1,
+             fov=.85,exposure=1,ssao=1,contact=1,shadows=True,msaaMode=1)
+  with _renderer(model,tmp_path) as draw:
+    def usage(**kw):
+      return draw(dict(req,**kw),hit=-1)[0]['aoBytes']
+    pixels = 257*177
+    for _ in range(2):
+      assert usage() == 5*pixels
+      assert usage(halfAO=True,temporalAO=True) == 21*pixels + 12*129*89
+      assert usage(halfAO=True,ssao=0) == 5*pixels
+      assert usage(temporalAO=True) == 21*pixels
+      assert usage(shadows=False) == 0
+
+
+@d3d11
 def test_native_pick_tree_tracks_pose(model,tmp_path):
   # Two overlapping grids in one mesh. A ray must find the closest triangle
   # even when the hierarchy visits another leaf first.

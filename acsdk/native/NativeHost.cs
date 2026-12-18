@@ -1023,6 +1023,35 @@ sealed class NativeHost : IDisposable {
       srv=Target(new ShaderResourceView(device,tex));
     }
   }
+  void DropScreen(ref RenderTargetView targetView,ref ShaderResourceView textureView) {
+    if(targetView==null)return;
+    targets.Remove(targetView);
+    targets.Remove(textureView);
+    targetView.Dispose(); textureView.Dispose();
+    targetView=null; textureView=null;
+  }
+  // Release optional buffers when the user turns an effect off. In
+  // particular, both temporal textures together use 126.6 MiB at 4K.
+  void ReleaseUnusedAO(Frame f,bool enabled) {
+    if(!enabled) {
+      DropScreen(ref linearTarget,ref linearView);
+      DropScreen(ref occlusionTarget,ref occlusionView);
+      DropScreen(ref filteredTarget,ref filteredView);
+    }
+    if(!enabled || !f.halfAO || f.ssao<=0) {
+      DropScreen(ref halfDepthTarget,ref halfDepthView);
+      DropScreen(ref halfAOTarget,ref halfAOView);
+    }
+    if(!enabled || !f.temporalAO)
+      for(int i=0;i<2;++i)DropScreen(ref historyTargets[i],ref historyViews[i]);
+  }
+  // Pixel storage only, excluding driver alignment and resource headers.
+  long AOBytes() {
+    long pixels=(long)width*height;
+    return pixels*((linearTarget!=null?5:0)+(filteredTarget!=null?1:0)+
+                   (historyTargets[0]!=null?16:0))+
+           (halfDepthTarget==null?0:12L*((width+1)/2)*((height+1)/2));
+  }
   void Unbind(params int[] slots) {
     ctx.OutputMerger.SetTargets(new RenderTargetView[0]);
     foreach(int slot in slots) ctx.PixelShader.SetShaderResource(null,slot);
@@ -1420,7 +1449,9 @@ sealed class NativeHost : IDisposable {
         }
       }
     }
-    if(f.shadows && !f.wire && (f.ssao>0 || f.contact>0)) {
+    bool screenShadows=f.shadows && !f.wire && (f.ssao>0 || f.contact>0);
+    ReleaseUnusedAO(f,screenShadows);
+    if(screenShadows) {
       Occlude(f);
       ctx.Rasterizer.State=f.cull?front:solid;
     } else { historyValid=false; aoKey=null; }
@@ -1458,7 +1489,7 @@ sealed class NativeHost : IDisposable {
     return new {hit,point,cacheMisses,pickTriangles,hdriRequest,hdriError,samples=1,limit=1,shaders=active.Select(Path.GetFileName).ToArray(),
       csp=active.Count(k=>programs[k].csp),skipped=scene.skipped,adjustments=scene.adjustments,
       failedTextures=badTextures,ignored=scene.ignored,msaa,
-      aoFrames=historyValid?temporalFrame:0,
+      aoFrames=historyValid?Math.Min(temporalFrame,HistoryFrames):0,aoBytes=AOBytes(),
       cspMaterials=scene.materials.Where(m=>m.locked.Length>0).Select(m=>m.source).Distinct().ToArray()};
   }
   unsafe void Copy(int page) {
