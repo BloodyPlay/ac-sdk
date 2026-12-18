@@ -397,3 +397,27 @@ Reproduced on the Mercedes seat. Compared front and oblique close-ups,
 wheel and exterior in DX11 with SSAO and contact shadows separately and
 together. The new bend test failed on the original shader. Windows suite
 with FBX and CM fixtures passed (431 passed, 5 platform skips).
+
+## Saving, KN5 memory and AC Native quality, 2026-12-18
+
+Save car mod as switches subsequent KN5 saves to the new destination.
+Merges preserve existing assets and backups. LOD repairs roll back on
+failed KN5 publication. FBX settings are written once and replaced
+atomically. The streaming KN5 reader halved peak Python allocations on
+the Mercedes from 500 to 251 MiB with an exact binary round trip.
+
+AC Native now caches compiled studio shaders, double-buffers Qt frames
+and uses per-mesh BVHs for picking. F6 → Quality controls MSAA, optional
+half-resolution and temporal SSAO, frustum and occlusion culling and
+shadow instancing. Claude Code implemented the new GPU passes, culling,
+instancing and regression scenes. Integration added MSAA plane fitting,
+bounded idle refinement, buffer release and conservative query reuse.
+Occlusion culling reuses visibility only for an unchanged view and depth
+state. It is off by default. Camera movement starts a new visibility test.
+
+Windows pytest with the Mercedes and FBX fixtures passed 452 tests, with
+five platform skips. Verified 260 identical picks, 140 culling comparisons
+within one channel level, both sides of the MSAA threshold and eight
+idle refinement frames. Median 4K interior frame including readback and
+Qt image preparation fell from 26.1 to 17.5 ms, or 14.2 ms with half SSAO.
+These measurements exclude window painting. No in-game testing.

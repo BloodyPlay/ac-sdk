@@ -57,6 +57,10 @@ python ac_sdk_editor.py car.fbx    # open a file directly
 - **Save** (Ctrl+S) stores your settings next to the FBX (`model.fbx.acsdk.json`). **Re-import** (Ctrl+R) reloads an updated FBX and keeps them.
 - **Export KN5** (Ctrl+E) writes the model for the game. The Issues panel lists problems first.
 - **Open KN5** (Ctrl+O) edits an existing model; Save writes it in place and keeps the original as `.bak`.
+- After **File → Save car mod as…**, **Ctrl+S** follows the new KN5.
+  When merging into another car, the editor fills missing files and keeps
+  existing backups, sound GUIDs, skins and CSP configuration. Car data
+  repairs and an explicitly requested base rebuild can still edit physics.
 - **Build car base** (Car menu, Ctrl+B, or the option in *Save car mod as*): writes a **clean base** (only the files the game needs: a plain RWD road car) or takes the physics of any car — its `data/` folder or its `data.acd` — and fits it to your model: wheelbase, track and tyre size from the `WHEEL_` nodes and wheel meshes, `GRAPHICS_OFFSET` and rear `BASEY` so the physics wheels sit exactly on the model's, `lods.ini` pointing at your model, light/mirror entries for meshes you don't have removed. It also writes a box `collider.kn5`, shadows and a valid `ui_car.json`. The old `data/` is kept as `data_backup_<date>`. A `data.acd` only decrypts with the folder name it was packed for; the SDK tries the folder name and the names of the car's `.kn5` files.
 - **Fix wheels (auto)** in Car structure: moves tyre/rim meshes that ended up in `SUSP_` into the empty `WHEEL_`, centres `WHEEL_` on its tyre and `SUSP_` on its wheel. An empty `WHEEL_` crashes the game.
 - A saved car is checked for what the game needs (car.ini mass/inertia, engine, drivetrain, suspensions, tyres, brakes, lods, collider, ui_car.json). Problems show in Issues as `[car] …`; on save you are offered to build the base.
@@ -368,6 +372,23 @@ libraries prepared from Content Manager as described below. Running
     softness**. The reflections slider updates on release. Turn off **HDR
     highlight roll-off** to compare the previous highlight response. **Reset**
     restores the default lighting controls and camera.
+  - **F6 → Quality** remembers your settings across restarts. **Auto** uses
+    4× MSAA up to five megapixels if supported. Select **Off** or **4×**
+    to override it. The panel shows the actual sample count.
+    - **Half-resolution SSAO** reduces the cost at high resolutions.
+      It respects depth and normal differences when enlarging the result.
+      Contact shadows stay at full resolution.
+    - **Temporal SSAO** reprojects previous shadow samples. The editor
+      requests up to seven more frames when the camera stops, then idles.
+      Both SSAO options start off. Adjust strength in **F6 → Shadows**.
+    - **Skip off-camera meshes** and **Instance duplicate shadow casters**
+      start on. Parts outside the view still cast shadows. **Skip occluded
+      meshes** is optional. It can speed up repeated views of dense scenes.
+      A camera or geometry change draws candidates again before reusing
+      visibility. Extra checks can cost time while orbiting.
+    - The panel reports the storage used by screen-space shadow textures,
+      the history length, the number of skipped meshes and draw counts
+      for the last shadow map. **Reset quality** restores these defaults.
   - In **F6 → Lights**, **Low beam** lights a wide area in front of the car.
     **High beam** adds a narrower, longer beam. Without a high-beam CSP
     assignment the preview uses the front running lights. **Rear lights only**
