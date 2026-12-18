@@ -15,6 +15,7 @@ import re
 import numpy as np
 
 from . import kn5
+from .atomic_file import atomic_file
 
 FORMAT = 1
 
@@ -199,10 +200,12 @@ def apply(model: kn5.KN5, settings: dict):
       model.textures.append(kn5.Texture(name, base64.b64decode(b64)))
 
 
-def save(path, model, imported_texture_names=()):
+def save(path, model, imported_texture_names=(), *, extra=None):
   data = extract(model)
   data['extra_textures'] = extra_textures(model, set(imported_texture_names))
-  with open(path, 'w', encoding='utf-8') as fp:
+  if extra:
+    data.update(extra)
+  with atomic_file(path, mode='w', encoding='utf-8') as fp:
     json.dump(data, fp, indent=1)
 
 

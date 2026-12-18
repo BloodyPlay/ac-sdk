@@ -25,9 +25,11 @@ import shutil
 import sys
 import tempfile
 from contextlib import contextmanager
+from pathlib import Path
 from datetime import datetime
 
 from . import kn5
+from .atomic_file import atomic_file
 from .acdata import IniDoc
 
 SUBDIRS = ('data', 'ui', 'skins', 'texture', 'animations', 'extension', 'sfx')
@@ -158,7 +160,9 @@ def staged_export(model, path):
   stage = tempfile.NamedTemporaryFile(dir=folder, suffix='.tmp', delete=False)
   try:
     with stage:
-      kn5.write(model, stage)
+      kn5.write_stream(model, stage)
+      stage.flush()
+      os.fsync(stage.fileno())
     backup = None
     if os.path.exists(path):
       stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
@@ -171,8 +175,9 @@ def staged_export(model, path):
           dst.close()
           os.unlink(backup)
           raise
-    yield backup
-    os.replace(stage.name, path)
+    with _protect_lods(folder):
+      yield backup
+      os.replace(stage.name, path)
   finally:
     if os.path.exists(stage.name):
       os.unlink(stage.name)
@@ -255,11 +260,14 @@ def write_lods(folder, model_file):
     if doc.get('LOD_0', 'FILE') == model_file:
       return False
     doc.set('LOD_0', 'FILE', model_file)
-    doc.save(backup=True)
+    if not os.path.exists(p + '.bak'):
+      shutil.copy2(p, p + '.bak')
+    with atomic_file(p, mode='w', encoding=doc.encoding, newline='') as fp:
+      fp.write(doc.text())
     return True
   text = ('[COCKPIT_HR]\nDISTANCE_SWITCH=0\n\n'
           f'[LOD_0]\nFILE={model_file}\nIN=0\nOUT=500\n')
-  with open(p, 'w', encoding='utf-8') as fp:
+  with atomic_file(p, mode='w', encoding='utf-8') as fp:
     fp.write(text)
   return True
 
@@ -294,6 +302,24 @@ def copy_donor(donor, folder, overwrite=False):
   return done
 
 
+@contextmanager
+def _protect_lods(folder):
+  """Repairs may create lods.ini before the final KN5 rename succeeds."""
+  lod = Path(folder) / 'data/lods.ini'
+  if lod.is_symlink() or lod.parent.is_symlink() or getattr(lod.parent,'is_junction',lambda:False)():
+    raise ValueError('Cannot safely update a linked LOD file or data directory.')
+  original = lod.read_bytes() if lod.exists() else None
+  try:
+    yield
+  except Exception:
+    if original is None:
+      lod.unlink(missing_ok=True)
+    elif not lod.exists() or lod.read_bytes() != original:
+      with atomic_file(lod) as fp:
+        fp.write(original)
+    raise
+
+
 class CarProject:
   """The car folder an imported model is being built into."""
 
@@ -312,6 +338,7 @@ class CarProject:
     # The folder is named after the model, inside a unique parent
     work_car = os.path.join(work, cid)
     proj = cls(cid, work_car)
+    proj._temporary_parent = work
     proj.make_structure(name)
     return proj
 
@@ -324,7 +351,7 @@ class CarProject:
       proj.model_file = os.path.basename(model)
     return proj
 
-  def make_structure(self, display_name=None):
+  def make_structure(self, display_name=None, *, create_lods=True):
     os.makedirs(self.work_dir, exist_ok=True)
     for d in SUBDIRS:
       if d == 'data' and os.path.isfile(os.path.join(self.work_dir, 'data.acd')):
@@ -346,7 +373,8 @@ class CarProject:
     if not os.path.isfile(ext):
       with open(ext, 'w', encoding='utf-8') as fp:
         fp.write('; Custom Shaders Patch settings for this car\n')
-    write_lods(self.work_dir, self.model_file)
+    if create_lods:
+      write_lods(self.work_dir, self.model_file)
 
   @property
   def model_path(self):
@@ -370,7 +398,6 @@ class CarProject:
     folder without deleting anything), writes the model there, and makes
     `dest` the working folder."""
     dest = os.path.abspath(dest)
-    from pathlib import Path
     from . import acdfile
     from .cardata import CarData
     from .acdata import decode_text
@@ -380,6 +407,8 @@ class CarProject:
     source = CarData(self.work_dir)
     output = model_file or self.model_file
     packed_copy = None
+    if not re.fullmatch(r'[^\\/:*?"<>|\x00-\x1f]+\.kn5', output, re.I) or output.lower()=='collider.kn5':
+      raise ValueError('Choose a KN5 file name without a path. collider.kn5 is reserved.')
     if target_acd.is_file():
       expected = lods_model(dest)
       if expected and output.lower() != expected.lower():
@@ -394,44 +423,73 @@ class CarProject:
         doc.set('LOD_0', 'FILE', output)
         files['lods.ini'] = doc.text().encode(enc)
       packed_copy = acdfile.write_bytes(files, acdfile.new_crypt_key(target_acd))
-    self.model_file = output
-    if Path(dest).resolve() != Path(self.work_dir).resolve():
-      os.makedirs(dest, exist_ok=True)
-      for root, dirs, files in os.walk(self.work_dir):
-        rel = os.path.relpath(root, self.work_dir)
-        if rel == '.' and (source.packed or target_acd.exists()):
-          dirs[:] = [d for d in dirs if d.lower() != 'data']
-        target = os.path.join(dest, rel) if rel != '.' else dest
-        os.makedirs(target, exist_ok=True)
-        for f in files:
-          s = os.path.join(root, f)
-          d = os.path.join(target, f)
-          if rel == '.' and f.lower() == 'data.acd':
-            continue
-          if f.lower().endswith('.kn5'):
-            # The main model is written below, after backing up the destination.
-            if (packed_copy is None or os.path.exists(d) or
-                f.lower() in (self.model_file.lower(), (lods_model(self.work_dir) or '').lower())):
-              continue
-          if os.path.exists(d) and rel in ('ui', 'skins', 'extension') or \
-              (os.path.exists(d) and rel.startswith('skins')):
-            continue          # keep the existing car's UI, skins, CSP config
-          if os.path.exists(d) and rel == 'data' and f != 'lods.ini':
-            continue          # keep the existing car's physics
-          if os.path.exists(d) and rel == 'data' and f == 'lods.ini':
-            continue          # updated below, keeping its other sections
-          shutil.copy2(s, d)
-      if packed_copy is not None:
-        with target_acd.open('xb') as fp:
-          fp.write(packed_copy)
-      if before_write is not None:
-        before_write(os.path.join(dest, self.model_file))
-      old = self.work_dir
-      self.work_dir = dest
-      if old.startswith(os.path.join(tempfile.gettempdir(), 'ac-sdk')):
-        shutil.rmtree(os.path.dirname(old), ignore_errors=True)
-    elif before_write is not None:
-      before_write(self.model_path)
+    old = self.work_dir
+    separate = Path(dest).resolve() != Path(old).resolve()
+    target = CarProject(Path(dest).name, dest, saved=True)
+    target.model_file = output
+    os.makedirs(dest, exist_ok=True)
+    if os.path.islink(target.model_path):
+      raise ValueError('Choose a regular file for the car model.')
+    # Finish the large write first. Neither changing the LOD nor switching
+    # the editor to the destination is safe before the new KN5 is complete.
+    path = target.model_path
+    with tempfile.TemporaryDirectory(dir=dest, prefix='.sdk-save-') as stage:
+      ready = Path(stage) / output
+      kn5.write(model, ready)
+      if os.path.isfile(path) and not os.path.exists(path + '.bak'):
+        with open(path, 'rb') as src, atomic_file(path + '.bak') as dst:
+          shutil.copyfileobj(src, dst)
+      with _protect_lods(dest):
+        if separate:
+          self._merge_missing(dest, output, source.packed or target_acd.exists(),
+                              packed_copy is not None)
+        if packed_copy is None:
+          if before_write is not None:
+            before_write(path)
+          target.make_structure(create_lods=False)
+        os.replace(ready, path)
+        if packed_copy is not None:
+          with atomic_file(target_acd) as fp:
+            fp.write(packed_copy)
+          target.make_structure(create_lods=False)
+        else:
+          write_lods(dest, output)
+    self.work_dir, self.car_id, self.model_file = dest, target.car_id, output
     self.saved = True
-    self.make_structure()
-    return self.write_model(model)
+    # Only a directory created by this object can be retired.
+    parent = getattr(self, '_temporary_parent', None)
+    if (separate and parent and Path(old).parent == Path(parent)
+        and not Path(dest).resolve().is_relative_to(Path(parent).resolve())):
+      shutil.rmtree(parent, ignore_errors=True)
+      self._temporary_parent = None
+    return path
+
+  def _merge_missing(self, dest, output, skip_data, include_lods):
+    """Fill gaps without replacing destination assets or importing backups."""
+    root = Path(self.work_dir)
+    main = {output.lower(), self.model_file.lower()}
+    if include_lods:
+      main.add((lods_model(root) or '').lower())
+    def backup(name):
+      name = name.lower()
+      return (name.endswith(('.bak', '.backup', '.tmp', '.partial'))
+              or name.startswith(('backup_', 'data_backup_', 'sfx_backup_')))
+    for folder, dirs, files in os.walk(root):
+      rel = Path(folder).relative_to(root)
+      dirs[:] = [d for d in dirs if not backup(d) and not (
+          skip_data and not rel.parts and d.lower() == 'data')]
+      out = Path(dest) / rel
+      if not out.resolve().is_relative_to(Path(dest).resolve()):
+        raise ValueError('Destination contains a linked directory outside the car.')
+      out.mkdir(parents=True, exist_ok=True)
+      for name in files:
+        key = name.lower()
+        if backup(name) or (not rel.parts and key == 'data.acd'):
+          continue
+        if key.endswith('.kn5') and (not include_lods or key in main):
+          continue
+        dst = out / name
+        if dst.exists() or dst.is_symlink():
+          continue
+        with (Path(folder)/name).open('rb') as src, atomic_file(dst) as fp:
+          shutil.copyfileobj(src, fp)

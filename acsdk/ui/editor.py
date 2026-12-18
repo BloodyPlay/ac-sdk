@@ -1516,15 +1516,10 @@ class Editor(QtWidgets.QMainWindow):
 
   def _write_settings(self):
     sp = project.settings_path(self.source)
-    project.save(sp, self.model, self.imported_textures)
-    data = project.load(sp)
-    data.update(self._settings_payload())
+    extra = self._settings_payload()
     if self.car is not None and self.car.saved:
-      data['car_folder'] = self.car.work_dir
-      data['car_model_file'] = self.car.model_file
-    import json
-    with open(sp, 'w', encoding='utf-8') as fp:
-      json.dump(data, fp, indent=1)
+      extra.update(car_folder=self.car.work_dir, car_model_file=self.car.model_file)
+    project.save(sp, self.model, self.imported_textures, extra=extra)
 
   def save_car_as(self):
     if not self._check_lamp_edits():
@@ -1558,6 +1553,7 @@ class Editor(QtWidgets.QMainWindow):
         path = self.car.model_path
         if self.source_kind == 'kn5':
           self.source = path
+          self.export_path = None
         self._set_model(self.model, self.source, self.source_kind,
                         self.imported_textures, keep_camera=True)
       else:
@@ -1574,6 +1570,14 @@ class Editor(QtWidgets.QMainWindow):
         path = self._save_step('Copying car files and writing KN5', self.car.save_to,
                                o['dest'], self.model, o['model_file'],
                                before_write=repair if check_data else None)
+        # Save car mod switches the working folder. Ctrl+S, recovery and
+        # subsequent exports must follow the same KN5, even if a later
+        # optional step (building physics, preview etc.) fails.
+        if self.source_kind == 'kn5':
+          self.source = path
+          self.export_path = None
+          self.autosave.track()
+          self._update_title()
         if check_data:
           self._show_repairs(repairs)
         if o['donor'] is not None:
