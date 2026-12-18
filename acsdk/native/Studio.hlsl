@@ -20,8 +20,12 @@ cbuffer Studio : register(b12) {
   float4 keyLight; // direction, number of studio fixtures
   float4 ambient, sunlight;
   float4 fixtures[24]; // position/range, radiance/radius, direction/cone
+  row_major float4x4 prevVP; // previous frame, for temporal reprojection
+  float4 temporal; // history valid, noise offset, longest history, previous pixel footprint
 }
 cbuffer Object : register(b1) { float4x4 world; }
+// Shadow-map instancing: the same transposed layout as Object.world.
+cbuffer Instances : register(b4) { float4x4 instanceWorld[64]; }
 Texture2D depthTex : register(t6);
 Texture2D hdr : register(t0);
 Texture2D glow : register(t1);
@@ -45,6 +49,11 @@ float4 FullVS(uint index:SV_VertexID):SV_Position {
 }
 float4 ShadowVS(float3 p:POSITION):SV_Position {
   return mul(mul(float4(p,1), world),sunVP);
+}
+// Identical vertex/index buffers drawn once per batch. Same arithmetic as
+// ShadowVS, so the shadow map is bit-identical to individual draws.
+float4 InstancedShadowVS(float3 p:POSITION,uint id:SV_InstanceID):SV_Position {
+  return mul(mul(float4(p,1), instanceWorld[id]),sunVP);
 }
 struct MaskedShadow { float4 position:SV_Position; float2 uv:TEXCOORD0; };
 MaskedShadow MaskedShadowVS(float3 p:POSITION,float2 uv:TEXCOORD0) {
@@ -338,7 +347,10 @@ float cameraDepth(float z,float2 pixel) {
     float3 ray=forward.xyz+rightDir.xyz*a.x+upDir.xyz*a.y;
     if(ray.y<-.00001) {
       float t=(origin.y-eye.y)/ray.y;
-      if(length((eye.xz+ray.xz*t-origin.xz)/max(bounds.xz,.001))<2.)return -t;
+      // A receiver beyond the reach of either effect needs no AO work.
+      float2 delta=abs(eye.xz+ray.xz*t-origin.xz);
+      float reach=max(occlusion.x>0 ? occlusion.z : 0,occlusion.y>0 ? occlusion.w+.08 : 0);
+      if(all(delta<=bounds.xz+reach) && length(delta/max(bounds.xz,.001))<2.)return -t;
     }
   }
   return 0;
@@ -346,11 +358,48 @@ float cameraDepth(float z,float2 pixel) {
 float LinearPS(float4 p:SV_Position):SV_Target {
   return cameraDepth(cameraZ.Load(int3(p.xy,0)),p.xy);
 }
+// Two depths belong to one surface: same class (object, floor, sky) and
+// within a tolerance that grows with the pixel footprint.
+bool sameSurface(float a,float b) {
+  if((a<0)!=(b<0) || (a==0)!=(b==0))return false;
+  float d=max(abs(a),abs(b));
+  return abs(abs(a)-abs(b))<=max(.02*d,d*lens.z*6.)+1.e-6;
+}
 float LinearMSPS(float4 p:SV_Position):SV_Target {
-  // Use one actual surface, never average across a silhouette.
-  float z=1;
-  [unroll] for(int i=0;i<4;i++) z=min(z,cameraMS.Load(int2(p.xy),i));
-  return cameraDepth(z,p.xy);
+  // Use one actual surface, never average across a silhouette. Choose the
+  // surface that covers most samples (ties go to the nearer one), so a
+  // single foreground sample no longer claims a pixel that is mostly
+  // background. ComposeOcclusionMSPS gives the other samples their own AO.
+  float d[4],lo=1,hi=0;
+  [unroll] for(int i=0;i<4;i++) {
+    d[i]=cameraMS.Load(int2(p.xy),i);
+    lo=min(lo,d[i]); hi=max(hi,d[i]);
+  }
+  float nearZ=cameraDepth(lo,p.xy);
+  if(lo==hi)return nearZ;
+  // On one plane the hardware depth is affine in screen coordinates.
+  // Reconstruct the pixel centre, avoiding a sawtooth along steep slopes
+  // from always taking the nearest of four different sample locations.
+  // Opposite sample pairs of the standard 4x pattern agree on a
+  // plane. Bound the depth span too: a 2+2 split across two different
+  // surfaces can have equal sums even at a large depth discontinuity.
+  float diag0=d[0]+d[3],diag1=d[1]+d[2];
+  if(hi<1 && abs(diag0-diag1)<max(5.e-7,(hi-lo)*.125) &&
+     cameraDepth(hi,p.xy)<nearZ*1.08)
+    return cameraDepth((diag0+diag1)*.25,p.xy);
+  float z[4];
+  [unroll] for(int k=0;k<4;k++) z[k]=cameraDepth(d[k],p.xy);
+  float best=z[0];
+  int bestCount=0;
+  [unroll] for(int a=0;a<4;a++) {
+    int count=0;
+    [unroll] for(int b=0;b<4;b++) count+=sameSurface(z[a],z[b]) ? 1 : 0;
+    // Sky (0) and the analytical floor sort behind every object.
+    float key=z[a]>0 ? z[a] : 1.e30;
+    float bestKey=best>0 ? best : 1.e30;
+    if(count>bestCount || (count==bestCount && key<bestKey)) { best=z[a]; bestCount=count; }
+  }
+  return best;
 }
 float3 rayAt(float2 pixel) {
   return float3((pixel-.5/viewport.xy)*float2(lens.z,-lens.z),1);
@@ -407,47 +456,209 @@ float ambientOcclusion(int2 pixel,float3 pos,float3 n,float noise,float bias) {
   }
   return sum*(3.25/20.);
 }
+float2 screenAt(float3 q) {
+  return .5/viewport.xy+q.xy*float2(lens.w,-lens.w)/q.z;
+}
 float contactShadow(float3 pos,float3 n,float noise,float bias) {
   float facing=dot(n,sunView.xyz);
-  if(facing<=0)return 0;
+  if(facing<=.07)return 0;
+  // Adaptive march toward the key light. The step count follows the ray's
+  // length on screen (one step per 1.5 px, 6..24 steps), so distant
+  // or foreshortened rays cost little and long rays do not skip pixels.
+  float len=occlusion.w;
+  // A ray toward the camera must stay in front of the near plane.
+  if(sunView.z<0)len=min(len,.9*pos.z/-sunView.z);
+  float pixels=length(screenAt(pos+sunView.xyz*len)-screenAt(pos));
+  // Shorter than a pixel and a half: nothing a screen-space ray can resolve.
+  if(pixels<1.5)return 0;
+  int steps=(int)clamp(ceil(pixels/1.5),6.,24.);
+  // Thickness: the configured fraction of the ray, but never thinner than
+  // the depth footprint of a pixel (which grows with distance and slope),
+  // so a sparse march at a distance cannot step through a thin caster.
+  float thickness=max(min(.045,len*.22),2.*pos.z*lens.z);
   float strength=0;
-  // March a short ray toward the key light. Reject distant foreground
-  // surfaces rather than letting them cast long shadows across the car.
-  float thickness=min(.045,occlusion.w*.22);
-  [unroll] for(int i=0;i<14;i++) {
-    float t=(i+noise+.5)/14.;
-    float3 samplePos=pos+sunView.xyz*(occlusion.w*t);
+  // Reject distant foreground surfaces rather than letting them cast long
+  // shadows across the car.
+  [loop] for(int i=0;i<steps;i++) {
+    float t=(i+noise+.5)/steps;
+    float3 samplePos=pos+sunView.xyz*(len*t);
     if(samplePos.z<=0)break;
-    int2 at=int2(floor(.5/viewport.xy+samplePos.xy*float2(lens.w,-lens.w)/samplePos.z));
+    int2 at=int2(floor(screenAt(samplePos)));
     float z=linearZ.Load(int3(at,0));
     float gap=samplePos.z-z;
     float above=dot(rayAt(at+.5)*z-pos,n);
-    if(z>0 && gap>bias && gap<thickness && above>bias) {
+    float thick=max(thickness,2.*samplePos.z*lens.z);
+    if(z>0 && gap>bias && gap<thick && above>bias) {
       float hit=saturate((above-bias)/max(.002,bias))*(1-smoothstep(.35,1.,t));
-      strength=max(strength,hit*(1-smoothstep(.6*thickness,thickness,gap)));
+      strength=max(strength,hit*(1-smoothstep(.6*thick,thick,gap)));
+      // Subsequent samples can only have a weaker distance envelope.
+      if(strength>=1-smoothstep(.35,1.,t))break;
     }
   }
   // Fade near grazing incidence where the light ray skims the receiver.
   return strength*smoothstep(.07,.31,facing);
+}
+float3 floorNormal() {
+  return float3(rightDir.y/length(rightDir.xyz),upDir.y/length(upDir.xyz),forward.y);
+}
+// Depth reconstruction errors scale with the pixel footprint along the
+// surface, which is 1/cos of the viewing angle. At grazing view angles a
+// fixed bias lets a flat receiver shadow itself (false AO and contact).
+float grazingBias(float z,float3 pos,float3 n) {
+  float bias=max(.00065,abs(z)*lens.z*.24);
+  float view=abs(dot(n,pos))*rsqrt(max(dot(pos,pos),1.e-12));
+  return bias*max(1.,.45/max(view,.06));
+}
+// On the outline of a surface (a neighbour is sky or clearly farther) the
+// depth-derived normal is one-sided and turns toward the camera, so a
+// convex edge seen at a grazing angle appears to shadow itself. Keep
+// contact on front-facing trim but fade out at grazing incidence.
+float silhouetteFade(int2 pixel,float z,float3 pos,float3 n) {
+  if(z<0)return 1;
+  float limit=z*(1+3.*lens.z);
+  bool edge=false;
+  [unroll] for(int k=0;k<4;k++) {
+    int2 d=k==0 ? int2(1,0) : k==1 ? int2(-1,0) : k==2 ? int2(0,1) : int2(0,-1);
+    float q=linearZ.Load(int3(pixel+d,0));
+    edge=edge || q<=0 || q>limit;
+  }
+  if(!edge)return 1;
+  float view=abs(dot(n,pos))*rsqrt(max(dot(pos,pos),1.e-12));
+  return smoothstep(.08,.6,view);
 }
 float OcclusionPS(float4 p:SV_Position):SV_Target {
   int2 pixel=int2(p.xy);
   float z=linearZ.Load(int3(pixel,0));
   if(z==0)return 0;
   float3 pos=rayAt(p.xy)*abs(z);
-  float noise=interleavedNoise(pixel);
-  float3 n=z<0 ? float3(rightDir.y/length(rightDir.xyz),upDir.y/length(upDir.xyz),forward.y)
-               : surfaceNormal(pixel,pos);
-  float bias=max(.00065,abs(z)*lens.z*.24);
+  float noise=frac(interleavedNoise(pixel)+temporal.y);
+  float3 n=z<0 ? floorNormal() : surfaceNormal(pixel,pos);
+  float bias=grazingBias(z,pos,n);
   float ao=0,contact=0;
   if(occlusion.x>0)ao=ambientOcclusion(pixel,pos,n,noise,bias)*occlusion.x;
-  if(occlusion.y>0)contact=contactShadow(pos,n,noise,bias)*occlusion.y*.34;
+  if(occlusion.y>0)contact=contactShadow(pos,n,noise,bias)*occlusion.y*.34*silhouetteFade(pixel,z,pos,n);
   return min(.78,ao+contact*(1-ao));
 }
-float4 ApplyOcclusionPS(float4 p:SV_Position):SV_Target {
+
+// Half-resolution SSAO. The studio constants are rescaled to the half
+// target while these passes run (viewport.xy, lens.zw).
+Texture2D<float> halfZ : register(t21);
+Texture2D<float4> halfAO : register(t22);
+float HalfDepthPS(float4 p:SV_Position):SV_Target {
+  // One real sample of the 2x2 block (the nearest surface), never a blend.
+  uint w,h;
+  linearZ.GetDimensions(w,h);
+  int2 at=int2(p.xy)*2;
+  float best=0;
+  [unroll] for(int j=0;j<2;j++)
+    [unroll] for(int i=0;i<2;i++) {
+      float z=linearZ.Load(int3(min(at+int2(i,j),int2(w,h)-1),0));
+      if(z!=0 && (best==0 || abs(z)<abs(best)))best=z;
+    }
+  return best;
+}
+float4 OcclusionHalfPS(float4 p:SV_Position):SV_Target {
+  // linearZ is the half-resolution depth here. Contact shadows are traced
+  // later at full resolution, where they keep thin trim and seams.
   int2 pixel=int2(p.xy);
-  float center=linearZ.Load(int3(pixel,0));
-  if(center==0)return 0;
+  float z=linearZ.Load(int3(pixel,0));
+  if(z==0)return float4(0,0,0,-1);
+  float3 pos=rayAt(p.xy)*abs(z);
+  float noise=frac(interleavedNoise(pixel)+temporal.y);
+  float3 n=z<0 ? floorNormal() : surfaceNormal(pixel,pos);
+  float ao=occlusion.x>0 ? ambientOcclusion(pixel,pos,n,noise,grazingBias(z,pos,n))*occlusion.x : 0;
+  return float4(ao,n);
+}
+float3 viewPosition(int2 at,out float z) {
+  z=linearZ.Load(int3(at,0));
+  return rayAt(at+.5)*abs(z);
+}
+// A cheap full-resolution normal for the upsampling weights: the one-sided
+// difference toward the neighbour on the same surface.
+float3 quickNormal(int2 pixel,float3 pos,float z) {
+  if(z<0)return floorNormal();
+  float zl,zr,zd,zu;
+  float3 l=viewPosition(pixel-int2(1,0),zl),r=viewPosition(pixel+int2(1,0),zr);
+  float3 d=viewPosition(pixel-int2(0,1),zd),u=viewPosition(pixel+int2(0,1),zu);
+  float el=zl>0 ? abs(zl-z) : 1.e30, er=zr>0 ? abs(zr-z) : 1.e30;
+  float ed=zd>0 ? abs(zd-z) : 1.e30, eu=zu>0 ? abs(zu-z) : 1.e30;
+  float3 dx=el<er ? pos-l : r-pos, dy=ed<eu ? pos-d : u-pos;
+  float3 n=cross(dx,dy);
+  if(dot(n,n)<1.e-20 || min(el,er)>1.e29 || min(ed,eu)>1.e29)return float3(0,0,-1);
+  n=normalize(n);
+  return dot(n,pos)>0 ? -n : n;
+}
+float UpsamplePS(float4 p:SV_Position):SV_Target {
+  // Joint bilateral upsampling: bilinear weights times plane distance
+  // (robust at grazing angles) times normal agreement. Fall back to the
+  // nearest matching half-resolution sample if no sample agrees.
+  int2 pixel=int2(p.xy);
+  float z=linearZ.Load(int3(pixel,0));
+  if(z==0)return 0;
+  float3 pos=rayAt(p.xy)*abs(z);
+  float3 nq=quickNormal(pixel,pos,z);
+  uint w,h;
+  halfZ.GetDimensions(w,h);
+  float2 c=p.xy*.5-.5;
+  int2 base=int2(floor(c));
+  float2 f=c-base;
+  float tolerance=max(.005,abs(z)*lens.z*6.);
+  float sum=0,total=0,fallback=0,nearest=1.e30;
+  [unroll] for(int j=0;j<2;j++) {
+    [unroll] for(int i=0;i<2;i++) {
+      int2 at=clamp(base+int2(i,j),int2(0,0),int2(w,h)-1);
+      float hz=halfZ.Load(int3(at,0));
+      if(hz==0 || (hz<0)!=(z<0))continue;
+      float4 a=halfAO.Load(int3(at,0));
+      float3 q=rayAt(at*2+1.)*abs(hz);
+      float plane=abs(dot(q-pos,nq));
+      float bilinear=(i ? f.x : 1-f.x)*(j ? f.y : 1-f.y)+.001;
+      float agree=pow(saturate(dot(a.yzw,nq)),4.);
+      float weight=bilinear*saturate(1-plane/tolerance)*(.05+.95*agree);
+      sum+=weight*a.x; total+=weight;
+      float gap=abs(abs(hz)-abs(z));
+      if(gap<nearest) { nearest=gap; fallback=a.x; }
+    }
+  }
+  float ao=total>1.e-5 ? sum/total : (nearest<2*tolerance ? fallback : 0);
+  float contact=0;
+  if(occlusion.y>0) {
+    // Same full-resolution normal as the regular path: a normal averaged
+    // from half-resolution samples is wrong at silhouettes and would turn
+    // shaded edges toward the light.
+    float3 n=z<0 ? floorNormal() : surfaceNormal(pixel,pos);
+    float noise=frac(interleavedNoise(pixel)+temporal.y);
+    contact=contactShadow(pos,n,noise,grazingBias(z,pos,n))*occlusion.y*.34*silhouetteFade(pixel,z,pos,n);
+  }
+  return min(.78,ao+contact*(1-ao));
+}
+
+// Temporal accumulation. History: AO, signed depth, frame count. A sample
+// is reused only if the reprojected point lands on the same surface.
+Texture2D<float4> history : register(t20);
+float4 TemporalPS(float4 p:SV_Position):SV_Target {
+  int2 pixel=int2(p.xy);
+  float z=linearZ.Load(int3(pixel,0));
+  float ao=obscurance.Load(int3(pixel,0));
+  if(z==0 || temporal.x<=0)return float4(ao,z,1,0);
+  float3 v=rayAt(p.xy)*abs(z);
+  float3 world=eye.xyz+normalize(rightDir.xyz)*v.x+normalize(upDir.xyz)*v.y+forward.xyz*v.z;
+  float4 clip=mul(float4(world,1),prevVP);
+  if(clip.w<=1.e-6)return float4(ao,z,1,0);
+  float2 prev=(clip.xy/clip.w*float2(.5,-.5)+.5)/viewport.xy;
+  int2 at=int2(floor(prev));
+  if(any(at<0) || any(at>=int2(round(1/viewport.xy))))return float4(ao,z,1,0);
+  float4 old=history.Load(int3(at,0));
+  float expected=z<0 ? -clip.w : clip.w;
+  // Include quantisation of half-precision history, but reject surfaces
+  // separated by more than a few pixels in the previous view.
+  if(old.z<1 || old.y*expected<=0 || abs(old.y-expected)>clip.w*max(.001,temporal.w*4.))
+    return float4(ao,z,1,0);
+  float count=min(old.z+1,temporal.z);
+  return float4(lerp(old.x,ao,1/count),z,count,0);
+}
+
+float filteredOcclusion(int2 pixel,float center) {
   // Cross-bilateral filter on signed depth. Prevent noise from bleeding
   // onto the sky or the ground at a silhouette, even at grazing angles.
   float threshold=max(abs(center)*lens.z*4,.005);
@@ -461,7 +672,41 @@ float4 ApplyOcclusionPS(float4 p:SV_Position):SV_Target {
       total+=w;
     }
   }
-  return float4(0,0,0,sum/total);
+  return sum/total;
+}
+float4 ApplyOcclusionPS(float4 p:SV_Position):SV_Target {
+  int2 pixel=int2(p.xy);
+  float center=linearZ.Load(int3(pixel,0));
+  if(center==0)return 0;
+  return float4(0,0,0,filteredOcclusion(pixel,center));
+}
+float FilterOcclusionPS(float4 p:SV_Position):SV_Target {
+  int2 pixel=int2(p.xy);
+  float center=linearZ.Load(int3(pixel,0));
+  return center==0 ? 0 : filteredOcclusion(pixel,center);
+}
+// 4x MSAA: run per sample. A sample on the surface chosen for the pixel
+// takes the pixel's AO; a sample of the other side of a silhouette takes
+// the AO of a neighbouring pixel on its own surface, or none. This removes
+// dark fringes on the sky or floor around a darkened edge, and light
+// fringes on a darkened surface behind a thin foreground part.
+Texture2D<float> filteredAO : register(t23);
+float4 ComposeOcclusionMSPS(float4 p:SV_Position,uint s:SV_SampleIndex):SV_Target {
+  int2 pixel=int2(p.xy);
+  float zs=cameraDepth(cameraMS.Load(pixel,s),pixel+.5);
+  float center=linearZ.Load(int3(pixel,0));
+  if(sameSurface(zs,center))return float4(0,0,0,filteredAO.Load(int3(pixel,0)));
+  if(zs==0)return 0;
+  float ao=0,best=1.e30;
+  [unroll] for(int y=-1;y<=1;y++) {
+    [unroll] for(int x=-1;x<=1;x++) {
+      int3 at=int3(pixel+int2(x,y),0);
+      float z=linearZ.Load(at);
+      float gap=abs(abs(z)-abs(zs));
+      if((x!=0 || y!=0) && sameSurface(z,zs) && gap<best) { best=gap; ao=filteredAO.Load(at); }
+    }
+  }
+  return float4(0,0,0,ao);
 }
 // Extract before averaging to retain subpixel LEDs. A soft knee on the
 // peak channel preserves saturated reds. Limit extreme modded emissives.

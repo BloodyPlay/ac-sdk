@@ -39,6 +39,9 @@ class Frame {
   public float[] eye, target, pick;
   public bool wire, ground, shadows;
   public bool cull=true;
+  // Defaults: full-resolution AO, no history, no occlusion queries.
+  public bool halfAO, temporalAO, occlusionCull;
+  public bool frustum=true, instancing=true;
   public int[] hidden;
   public Dictionary<int,float[]> pose;
   public Dictionary<string,float[]> lamps;
@@ -249,6 +252,7 @@ sealed class NativeHost : IDisposable {
   readonly PixelShader background,environment,filterCube,post,select,cutoutPS,maskedShadowPS;
   readonly PixelShader brightPass,downsample,combineBloom;
   readonly PixelShader resolveDepth,resolveDepthMS,occlusion,applyOcclusion;
+  readonly PixelShader halfDepth,occlusionHalf,upsample,temporalPS,filterOcclusion,composeOcclusion;
   readonly VertexShader studioVS;
   readonly PixelShader paintPS,relightPS;
   readonly InputLayout studioLayout;
@@ -256,8 +260,16 @@ sealed class NativeHost : IDisposable {
   readonly RasterizerState lightFront,lightSolid;
   readonly Buffer paint;
   readonly float[] paintData=new float[20];
-  RenderTargetView linearTarget,occlusionTarget;
-  ShaderResourceView depthView,linearView,occlusionView;
+  RenderTargetView linearTarget,occlusionTarget,halfDepthTarget,halfAOTarget,filteredTarget;
+  ShaderResourceView depthView,linearView,occlusionView,halfDepthView,halfAOView,filteredView;
+  // Temporal AO history, ping-pong: AO, signed depth, frame count.
+  readonly RenderTargetView[] historyTargets=new RenderTargetView[2];
+  readonly ShaderResourceView[] historyViews=new ShaderResourceView[2];
+  int historyIndex,temporalFrame;
+  bool historyValid,aoReset=true;
+  string aoKey;
+  Matrix lastVP;
+  float lastFootprint;
   // Half through sixteenth resolution, then a quarter-size filtered composite.
   readonly RenderTargetView[] glowTargets=new RenderTargetView[5];
   readonly ShaderResourceView[] glowViews=new ShaderResourceView[5];
@@ -282,7 +294,8 @@ sealed class NativeHost : IDisposable {
   Vector3 eye,forward,right,up;
   Matrix vp,sun;
   // Camera + environment, direct lighting, then eight 3-vector studio lights.
-  readonly float[] settings=new float[116+8*12];
+  readonly float[] settings=new float[116+8*12+20];
+  const int PrevVP=212, Temporal=228, HistoryFrames=16;
   readonly SamplerState panoramaSampler;
   ShaderResourceView panorama;
   string panoramaPath,lastPanorama;
@@ -635,6 +648,9 @@ sealed class NativeHost : IDisposable {
     brightPass=Pixel("BrightPS"); downsample=Pixel("DownPS"); combineBloom=Pixel("GlowPS");
     resolveDepth=Pixel("LinearPS"); resolveDepthMS=Pixel("LinearMSPS");
     occlusion=Pixel("OcclusionPS"); applyOcclusion=Pixel("ApplyOcclusionPS");
+    halfDepth=Pixel("HalfDepthPS"); occlusionHalf=Pixel("OcclusionHalfPS"); upsample=Pixel("UpsamplePS");
+    temporalPS=Pixel("TemporalPS"); filterOcclusion=Pixel("FilterOcclusionPS");
+    composeOcclusion=Pixel("ComposeOcclusionMSPS");
     using(var code=Compile("StudioVS","vs_5_0")) {
       studioVS=Keep(new VertexShader(device,code));
       studioLayout=Keep(new InputLayout(device,code,new[]{
@@ -718,8 +734,10 @@ sealed class NativeHost : IDisposable {
     hdrTarget=Target(new RenderTargetView(device,hdr));
     resolved=msaa==1 ? hdr : Target(new Texture2D(device,Description(w,h,format,BindFlags.ShaderResource,1)));
     hdrView=Target(new ShaderResourceView(device,resolved));
-    linearTarget=occlusionTarget=null;
-    linearView=occlusionView=null;
+    linearTarget=occlusionTarget=halfDepthTarget=halfAOTarget=filteredTarget=null;
+    linearView=occlusionView=halfDepthView=halfAOView=filteredView=null;
+    Array.Clear(historyTargets,0,2); Array.Clear(historyViews,0,2);
+    historyValid=false;
     using(var z=new Texture2D(device,Description(w,h,Format.R32_Typeless,BindFlags.DepthStencil|BindFlags.ShaderResource,msaa))) {
       depth=Target(new DepthStencilView(device,z,new DepthStencilViewDescription {
         Dimension=msaa==1 ? DepthStencilViewDimension.Texture2D : DepthStencilViewDimension.Texture2DMultisampled,
@@ -760,6 +778,8 @@ sealed class NativeHost : IDisposable {
 
   void Apply(Frame f) {
     if(f.update!=null || f.textures!=null) { refreshProbes=true; dirty=true; }
+    if(f.update!=null || f.textures!=null || f.drop!=null || f.hidden!=null || f.pose!=null || f.changes!=null)
+      aoReset=true;
     if(f.update!=null) {
       if(f.update.meshes!=null) Geometry(f.update.meshes);
       // Reuse compiled shader pairs, geometry and textures on shader/slot edits.
@@ -996,33 +1016,107 @@ sealed class NativeHost : IDisposable {
 
   // Sample only the opaque depth buffer. Compositing here leaves transparent
   // glass, light inserts, selection and the later bloom pass intact.
-  void Occlude() {
-    if(linearTarget==null) {
-      var d=Description(width,height,Format.R32_Float,BindFlags.RenderTarget|BindFlags.ShaderResource,1);
-      using(var tex=new Texture2D(device,d)) {
-        linearTarget=Target(new RenderTargetView(device,tex));
-        linearView=Target(new ShaderResourceView(device,tex));
-      }
-      d.Format=Format.R8_UNorm;
-      using(var tex=new Texture2D(device,d)) {
-        occlusionTarget=Target(new RenderTargetView(device,tex));
-        occlusionView=Target(new ShaderResourceView(device,tex));
-      }
+  void ScreenTarget(int w,int h,Format format,out RenderTargetView rtv,out ShaderResourceView srv) {
+    var d=Description(w,h,format,BindFlags.RenderTarget|BindFlags.ShaderResource,1);
+    using(var tex=new Texture2D(device,d)) {
+      rtv=Target(new RenderTargetView(device,tex));
+      srv=Target(new ShaderResourceView(device,tex));
     }
-    Bind(studio,12);
+  }
+  void Unbind(params int[] slots) {
     ctx.OutputMerger.SetTargets(new RenderTargetView[0]);
+    foreach(int slot in slots) ctx.PixelShader.SetShaderResource(null,slot);
+  }
+  // Which settings invalidate the AO history. Camera motion does not: the
+  // temporal pass reprojects and rejects samples from other surfaces.
+  string OcclusionKey(Frame f) {
+    return String.Join(",",new object[]{f.ssao,f.contact,f.aoRadius,f.contactLength,f.halfAO,f.wire,
+      f.ground,f.cull,f.shadows,f.lighting,width,height,msaa,f.frustum,f.occlusionCull,
+      settings[104],settings[105],settings[106]});
+  }
+  void Occlude(Frame f) {
+    int hw=(width+1)/2, hh=(height+1)/2;
+    if(linearTarget==null) {
+      ScreenTarget(width,height,Format.R32_Float,out linearTarget,out linearView);
+      ScreenTarget(width,height,Format.R8_UNorm,out occlusionTarget,out occlusionView);
+    }
+    bool halfAO=f.halfAO && f.ssao>0;
+    if(halfAO && halfDepthTarget==null) {
+      ScreenTarget(hw,hh,Format.R32_Float,out halfDepthTarget,out halfDepthView);
+      ScreenTarget(hw,hh,Format.R16G16B16A16_Float,out halfAOTarget,out halfAOView);
+    }
+    if(msaa>1 && filteredTarget==null)
+      ScreenTarget(width,height,Format.R8_UNorm,out filteredTarget,out filteredView);
+    // Use 8 bytes per pixel for history. On a reset present the original
+    // R8 signal while seeding history, so frame one has no rounding error.
+    if(f.temporalAO && historyTargets[0]==null)
+      for(int i=0;i<2;++i) ScreenTarget(width,height,Format.R16G16B16A16_Float,out historyTargets[i],out historyViews[i]);
+    string key=f.temporalAO?OcclusionKey(f):null;
+    if(!f.temporalAO || aoReset || key!=aoKey) { historyValid=false; temporalFrame=0; }
+    aoKey=key; aoReset=false;
+    bool reuse=f.temporalAO && historyValid;
+    Write(settings,PrevVP,lastVP,false);
+    settings[Temporal]=reuse?1:0;
+    // Rotate the sampling pattern each accumulated frame (golden ratio).
+    settings[Temporal+1]=f.temporalAO?(float)((temporalFrame*0.6180339887498949)%1.0):0;
+    settings[Temporal+2]=HistoryFrames;
+    settings[Temporal+3]=lastFootprint;
+    Upload(studio,settings);
+    Bind(studio,12);
+    Unbind();
     int slot=msaa==1?12:13;
     ctx.PixelShader.SetShaderResource(depthView,slot);
     Screen(linearTarget,msaa==1?resolveDepth:resolveDepthMS);
-    ctx.PixelShader.SetShaderResource(null,slot);
-    ctx.OutputMerger.SetTargets(new RenderTargetView[0]);
-    ctx.PixelShader.SetShaderResource(linearView,14);
-    Screen(occlusionTarget,occlusion);
-    ctx.OutputMerger.SetTargets(new RenderTargetView[0]);
-    ctx.PixelShader.SetShaderResource(occlusionView,16);
-    Screen(hdrTarget,applyOcclusion,blend);
-    ctx.PixelShader.SetShaderResource(null,14);
-    ctx.PixelShader.SetShaderResource(null,16);
+    Unbind(slot);
+    if(halfAO) {
+      Viewport(hw,hh);
+      ctx.PixelShader.SetShaderResource(linearView,14);
+      Screen(halfDepthTarget,halfDepth);
+      Unbind(14);
+      // Half-resolution constants: pixel size and metres per pixel double.
+      float vx=settings[60],vy=settings[61],lz=settings[98],lw=settings[99];
+      settings[60]=1f/hw; settings[61]=1f/hh; settings[98]=lz*2; settings[99]=lw*.5f;
+      Upload(studio,settings);
+      ctx.PixelShader.SetShaderResource(halfDepthView,14);
+      Screen(halfAOTarget,occlusionHalf);
+      Unbind(14);
+      settings[60]=vx; settings[61]=vy; settings[98]=lz; settings[99]=lw;
+      Upload(studio,settings);
+      Viewport(width,height);
+      ctx.PixelShader.SetShaderResource(linearView,14);
+      ctx.PixelShader.SetShaderResource(halfDepthView,21);
+      ctx.PixelShader.SetShaderResource(halfAOView,22);
+      Screen(occlusionTarget,upsample);
+      Unbind(21,22);
+    } else {
+      ctx.PixelShader.SetShaderResource(linearView,14);
+      Screen(occlusionTarget,occlusion);
+      Unbind();
+    }
+    var ao=occlusionView;
+    if(f.temporalAO) {
+      int next=historyIndex^1;
+      ctx.PixelShader.SetShaderResource(occlusionView,16);
+      ctx.PixelShader.SetShaderResource(reuse?historyViews[historyIndex]:null,20);
+      Screen(historyTargets[next],temporalPS);
+      Unbind(16,20);
+      historyIndex=next; historyValid=true;
+      if(reuse) ao=historyViews[next];
+      temporalFrame++;
+    }
+    ctx.PixelShader.SetShaderResource(ao,16);
+    if(msaa==1) Screen(hdrTarget,applyOcclusion,blend);
+    else {
+      Screen(filteredTarget,filterOcclusion);
+      Unbind(16);
+      ctx.PixelShader.SetShaderResource(filteredView,23);
+      ctx.PixelShader.SetShaderResource(depthView,13);
+      Screen(hdrTarget,composeOcclusion,blend);
+      Unbind(13,23);
+    }
+    Unbind(14,16);
+    lastVP=vp;
+    lastFootprint=settings[98];
     ctx.OutputMerger.SetTargets(depth,hdrTarget);
   }
   void Bloom() {
@@ -1327,9 +1421,9 @@ sealed class NativeHost : IDisposable {
       }
     }
     if(f.shadows && !f.wire && (f.ssao>0 || f.contact>0)) {
-      Occlude();
+      Occlude(f);
       ctx.Rasterizer.State=f.cull?front:solid;
-    }
+    } else { historyValid=false; aoKey=null; }
     // A single mesh can span both lenses. Its centre can be nearer than
     // the outer glass even though every LED lies behind that depth writer.
     // Draw lit inserts before the shell, still testing against opaque parts.
@@ -1364,6 +1458,7 @@ sealed class NativeHost : IDisposable {
     return new {hit,point,cacheMisses,pickTriangles,hdriRequest,hdriError,samples=1,limit=1,shaders=active.Select(Path.GetFileName).ToArray(),
       csp=active.Count(k=>programs[k].csp),skipped=scene.skipped,adjustments=scene.adjustments,
       failedTextures=badTextures,ignored=scene.ignored,msaa,
+      aoFrames=historyValid?temporalFrame:0,
       cspMaterials=scene.materials.Where(m=>m.locked.Length>0).Select(m=>m.source).Distinct().ToArray()};
   }
   unsafe void Copy(int page) {

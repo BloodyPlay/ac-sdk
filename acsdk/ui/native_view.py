@@ -70,12 +70,34 @@ class NativeView(CustomShowroom):
     self.editor = editor
     self.diagnostics = {}
     self.page = 0
+    self._refining = False
+    self._remaining = 0
 
   def _send(self,req,uploads=()):
     # Exactly one request is outstanding. Keep the displayed frame intact
     # until the host has finished writing the other half of the mapping.
+    if not self._refining:
+      accumulate = (req['temporalAO'] and req['shadows'] and not req['wire']
+                    and (req['ssao'] or req['contact']))
+      self._remaining = 7 if accumulate else 0
     req['page'] = 1-self.page
     super()._send(req,uploads)
+
+  def _refine(self):
+    # Rebuild from current state instead of resending deltas (pose, pick,
+    # material uploads). A real input always supersedes the idle request.
+    if not self._remaining or self.busy or not self.proc or not self.view.isVisible():
+      return
+    self.request()
+    if self.busy or not self.proc or self.closed:
+      return
+    self._refining = True
+    self._remaining -= 1
+    self.last = None
+    try:
+      self.request()
+    finally:
+      self._refining = False
 
   def _frame_image(self,w,h):
     self.page = 1-self.page
@@ -271,6 +293,8 @@ class NativeView(CustomShowroom):
     v.target += right*(limits[0]-limits[1])*tx/2 + up*(limits[2]-limits[3])*tangent/2
 
   def _reported(self, response):
+    if self._remaining:
+      self.idle.start(120 if self._remaining==7 else 1)
     self.csp_materials = set(response.get('cspMaterials',()))
     paint = getattr(self.editor.showroom,'paint_window',None)
     if paint is not None:

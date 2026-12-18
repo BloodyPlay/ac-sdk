@@ -308,7 +308,22 @@ def test_native_live_edits_keep_device_and_frame(model, tmp_path, monkeypatch):
     model = editor.model = copy.deepcopy(model)
     rebuild()
     assert draw()!=original
-    assert not errors
+    # No continuous redraw in an idle scene. Refinement must also work
+    # without a new camera event and must stop when the effect is disabled.
+    view.shadows=True
+    editor.showroom.temporal_ao.setChecked(True)
+    draw()
+    assert bridge._remaining==7
+    monkeypatch.setattr(view,'isVisible',lambda:True)
+    for remaining in reversed(range(7)):
+      bridge.idle.stop()
+      bridge._refine()
+      draw()
+      assert bridge._remaining==remaining
+    assert not bridge.idle.isActive()
+    editor.showroom.temporal_ao.setChecked(False)
+    draw()
+    assert bridge._remaining==0 and not errors
   finally:
     editor.close()
     editor.deleteLater()
