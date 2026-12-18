@@ -306,6 +306,35 @@ def test_native_live_edits_keep_device_and_frame(model, tmp_path, monkeypatch):
 
 
 @d3d11
+def test_screen_shadows_on_smooth_bend(model,tmp_path):
+  # Smooth-shaded upholstery with a shallow fold. The central edge changes
+  # the geometric slope, but should not create a step in the lighting.
+  panel = model.root.children[0]
+  xs = np.array([-.24,-.12,-.05,0,.05,.1,.24])
+  zs = np.array([.012,0,0,0,.019,.082,.22])
+  panel.vertices = verts = np.zeros(2*len(xs),dtype=kn5.VERTEX_DTYPE)
+  verts['pos'] = [[x,y,z] for x,z in zip(xs,zs) for y in (-.24,.24)]
+  verts['normal'] = [0,0,1]
+  verts['tangent'] = [1,0,0]
+  panel.indices = np.array([[i,i+2,i+1,i+1,i+2,i+3]
+                            for i in range(0,len(verts)-2,2)],dtype='<u2').ravel()
+  panel.cast_shadows = False
+  buf = BytesIO()
+  Image.new('RGB',(4,4),(150,150,150)).save(buf,'DDS')
+  model.textures[0].data = buf.getvalue()
+  req = dict(width=512,height=256,selected=-1,eye=[0,0,.55],target=[0,0,0],
+             fov=.52,exposure=1,shadows=True)
+  with _renderer(model,tmp_path) as draw:
+    def profile(**kw):
+      return draw(dict(req,**kw),hit=-1)[1][64:192,220:292,:3].mean(axis=(0,2))
+    shade = profile()-profile(ssao=1.5)
+    # Keep the broad shadow, but reject a narrow ridge at the centre.
+    # A four-pixel second difference cancels the underlying brightness ramp.
+    assert shade.mean()>5
+    assert np.max(np.abs(shade[8:]-2*shade[4:-4]+shade[:-8]))<5.5
+
+
+@d3d11
 def test_screen_shadows_on_raised_trim(model,tmp_path):
   import copy
   # A strip 25 mm above the surface casts a short shadow below its lower

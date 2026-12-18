@@ -386,3 +386,14 @@ editing windows retain the SDK renderer. Set ACSDK_TEST_CM to a local car
 KN5 to exercise the Direct3D smoke test. 187 pytest tests passed with that
 test and the four FBX fixtures. Checked orbit on 15 other cars, plus picking,
 lights, material edits and door animation on the Mercedes.
+
+## AC Native screen-space shadows, 2026-12-18
+
+One-pixel depth normals made smooth seats look faceted. Estimate slopes
+at multiple scales in reciprocal depth, reject discontinuities and fade
+grazing contact rays. Only the editor's screen-space passes changed.
+
+Reproduced on the Mercedes seat. Compared front and oblique close-ups,
+wheel and exterior in DX11 with SSAO and contact shadows separately and
+together. The new bend test failed on the original shader. Windows suite
+with FBX and CM fixtures passed (431 passed, 5 platform skips).

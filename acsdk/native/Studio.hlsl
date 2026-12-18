@@ -358,13 +358,36 @@ float3 rayAt(float2 pixel) {
 float zAt(int2 pixel) {
   return abs(linearZ.Load(int3(pixel,0)));
 }
-float3 tangentAt(int2 pixel,float3 pos,int2 step) {
-  float a=zAt(pixel-step), b=zAt(pixel+step);
-  // Use the nearest side to avoid tilting the normal over a depth edge.
-  if(a>0 && (b==0 || abs(a-pos.z)<abs(b-pos.z)))
-    return pos-rayAt(pixel+.5-step)*a;
-  if(b>0)return rayAt(pixel+.5+step)*b-pos;
-  return float3(step.x,-step.y,0);
+float interleavedNoise(int2 pixel) {
+  return frac(52.9829189*frac(dot(pixel,float2(.06711056,.00583715))));
+}
+// A one-pixel depth derivative exposes every triangle on smooth upholstery.
+// Fit the tangent over successively wider spans, in reciprocal depth so
+// that a tilted plane has the same slope at every scale. Reject samples
+// that depart sharply from the previous span (trim, silhouettes or sky).
+float surfaceSlope(int2 pixel,int2 axis,float z,float span) {
+  float a=linearZ.Load(int3(pixel-axis,0)), b=linearZ.Load(int3(pixel+axis,0));
+  bool left=a>0 && (b<=0 || abs(a-z)<abs(b-z));
+  float nearZ=left ? a : b;
+  float slope=nearZ>0 ? (1.-z/nearZ)*(left ? -lens.w : lens.w) : 0.;
+  [unroll] for(int i=0;i<3;i++) {
+    int r=max(2,int(round(span*exp2(i-2))));
+    float2 depths=float2(linearZ.Load(int3(pixel-axis*r,0)),
+                         linearZ.Load(int3(pixel+axis*r,0)));
+    float2 slopes=(1.-z/max(depths,1.e-6))*float2(-1,1)*(lens.w/r);
+    float2 error=abs(slopes-slope)/(1.+abs(slope));
+    float2 weights=step(1.e-6,depths)*(1.-smoothstep(.3,.65,error));
+    slope+=dot(weights,slopes-slope)/max(1.5,weights.x+weights.y);
+  }
+  return slope;
+}
+float3 surfaceNormal(int2 pixel,float3 pos) {
+  // Dither the span to avoid imprints of the sampling offsets at depth edges.
+  float jitter=interleavedNoise(pixel.yx);
+  float span=clamp(.022*lens.w/pos.z,3.,32.)*(.65+.7*jitter);
+  float sx=surfaceSlope(pixel,int2(1,0),pos.z,span);
+  float sy=surfaceSlope(pixel,int2(0,1),pos.z,span);
+  return normalize(float3(sx,-sy,-1.-dot(float2(sx,-sy),pos.xy/pos.z)));
 }
 float ambientOcclusion(int2 pixel,float3 pos,float3 n,float noise,float bias) {
   float radius=occlusion.z;
@@ -404,18 +427,17 @@ float contactShadow(float3 pos,float3 n,float noise,float bias) {
       strength=max(strength,hit*(1-smoothstep(.6*thickness,thickness,gap)));
     }
   }
-  return strength*saturate(facing*4.);
+  // Fade near grazing incidence where the light ray skims the receiver.
+  return strength*smoothstep(.07,.31,facing);
 }
 float OcclusionPS(float4 p:SV_Position):SV_Target {
   int2 pixel=int2(p.xy);
   float z=linearZ.Load(int3(pixel,0));
   if(z==0)return 0;
   float3 pos=rayAt(p.xy)*abs(z);
-  float3 dx=tangentAt(pixel,pos,int2(1,0)),dy=tangentAt(pixel,pos,int2(0,1));
-  float3 n=cross(dx,dy);
-  n*=rsqrt(max(dot(n,n),1.e-24));
-  if(z<0)n=float3(rightDir.y/length(rightDir.xyz),upDir.y/length(upDir.xyz),forward.y);
-  float noise=frac(52.9829189*frac(dot(pixel,float2(.06711056,.00583715))));
+  float noise=interleavedNoise(pixel);
+  float3 n=z<0 ? float3(rightDir.y/length(rightDir.xyz),upDir.y/length(upDir.xyz),forward.y)
+               : surfaceNormal(pixel,pos);
   float bias=max(.00065,abs(z)*lens.z*.24);
   float ao=0,contact=0;
   if(occlusion.x>0)ao=ambientOcclusion(pixel,pos,n,noise,bias)*occlusion.x;
