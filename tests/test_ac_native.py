@@ -251,11 +251,12 @@ def test_native_live_edits_keep_device_and_frame(model, tmp_path, monkeypatch):
     assert len(bridge.memory)==cm.FRAME_BYTES*2
     assert original.pixelColor(10,10).alpha()==255
     page=bridge.page
+    held = bridge.image
     proc = bridge.proc
     folder = Path(bridge.folder.name)
     rebuild({id(mesh):np.array([.7,0.,0.])})
     assert draw()!=original
-    assert bridge.page!=page
+    assert bridge.page!=page and held==original
     rebuild()
     assert draw()==original and not (folder/'geometry.patch').exists()
 
@@ -321,6 +322,9 @@ def test_native_live_edits_keep_device_and_frame(model, tmp_path, monkeypatch):
       draw()
       assert bridge._remaining==remaining
     assert not bridge.idle.isActive()
+    assert bridge.diagnostics['aoFrames']==8
+    assert '8 frames' in editor.showroom.quality_stats.text()
+    assert bridge.diagnostics['stats']['drawn']==1
     editor.showroom.temporal_ao.setChecked(False)
     draw()
     assert bridge._remaining==0 and not errors

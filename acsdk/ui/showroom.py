@@ -212,7 +212,7 @@ class Showroom(W.QFrame):
     self.frustum = flag('frustum','Skip off-camera meshes',True,
         'Keep off-camera shadow casters in the shadow pass.')
     self.occlusion_cull = flag('occlusion_cull','Skip occluded meshes',False,
-        'Test hidden geometry before shading. Most useful in dense interiors.')
+        'Reuse visibility at the same camera angle. Moving the camera or a part triggers a fresh check.')
     self.instancing = flag('instancing','Instance duplicate shadow casters',True,
         'Draw identical geometry with separate transforms in the shadow pass.')
     self.quality_stats = note('')

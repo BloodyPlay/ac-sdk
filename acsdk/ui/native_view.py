@@ -309,18 +309,20 @@ class NativeView(CustomShowroom):
     frames = response.get('aoFrames',0)
     if frames:
       stats += f' · {frames} frame' + ('s' if frames!=1 else '')
+    counters = response.get('stats')
+    if counters:
+      stats += (f"\nMeshes · {counters['drawn']} drawn · {counters['frustumCulled']} outside"
+                f" · {counters['occlusionCulled']} occluded"
+                f"\nShadow map · {counters['shadowDraws']} draws · {counters['shadowInstances']} instanced")
     label = self.editor.showroom.quality_stats
     if label.text()!=stats:
       label.setText(stats)
-    if self.diagnostics.get('msaa')!=response['msaa']:
+    previous, self.diagnostics = self.diagnostics, response
+    if previous.get('msaa')!=response['msaa']:
       self.editor.showroom.msaa_actual.setText(f"Active MSAA · {response['msaa']}×")
-    if self.diagnostics.get('msaa')==response['msaa'] and self.diagnostics.get('shaders') == response.get('shaders') and (
-        self.diagnostics.get('failedTextures') == response.get('failedTextures') and
-        self.diagnostics.get('ignored') == response.get('ignored') and
-        self.diagnostics.get('skipped') == response.get('skipped') and
-        self.diagnostics.get('adjustments') == response.get('adjustments')):
+    keys = ('msaa','shaders','failedTextures','ignored','skipped','adjustments','csp')
+    if all(previous.get(key)==response.get(key) for key in keys):
       return
-    self.diagnostics = response
     count, csp = len(response['shaders']), response['csp']
     info = (f"AC Native · Direct3D 11 · {count-csp} Kunos · {csp} CSP SDK"
             f" · {response['msaa']}× MSAA · {response['adjustments']} config overrides")

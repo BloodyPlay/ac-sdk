@@ -152,6 +152,14 @@ class Mesh {
   public ushort[] faces;
   public BoundingBox box;
   public Vector3 center;
+  // World-space bounds of the transformed box (frustum/occlusion culling).
+  public BoundingBox bounds;
+  // FNV-1a over positions and indices: what the depth-only shadow pass reads.
+  public ulong shape;
+  public int duplicate=-1;
+  // Results are valid only for a matching view and unchanged depth state.
+  public bool occluded, pending;
+  public Query query;
 }
 
 class Material {
@@ -302,6 +310,18 @@ sealed class NativeHost : IDisposable {
   float[] skyLight;
   float lastYaw,lastGain;
   readonly float[] objectData=new float[16];
+  // Camera visibility and depth-only instancing.
+  const int InstanceBatch=64;
+  readonly Buffer instances,boxVB,boxIB;
+  readonly float[] instanceData=new float[InstanceBatch*16];
+  readonly VertexShader instancedShadowVS;
+  Matrix queryVP;
+  bool queryValid,queryCull,queryFrustum;
+  int queryPaint;
+  float near;
+  bool lastInstancing=true;
+  int drawn,frustumCulled,occlusionTested,occlusionCulled;
+  int shadowDraws,shadowInstances,instanceBatches;
   bool dirty=true, shadowEnabled;
   string hlsl,shaderCache,shaderKey;
   int cacheMisses;
@@ -477,6 +497,7 @@ sealed class NativeHost : IDisposable {
         } else {
           resources.Remove(old.vb); resources.Remove(old.ib);
           old.vb.Dispose(); old.ib.Dispose();
+          if(old.query!=null) { old.query.Dispose(); old.query=null; }
         }
       }
       objects.Clear();
@@ -508,9 +529,20 @@ sealed class NativeHost : IDisposable {
         }
         m.box=BoundingBox.FromPoints(m.positions);
         if(m.indices>=288)m.pickTree=new PickTree(m);
+        m.shape=Shape(m.positions,m.faces);
+        m.occluded=m.pending=false;
         m.center=(m.box.Minimum+m.box.Maximum)*.5f;
         objects.Add(m);
       }
+    }
+    // Prove equality once per geometry edit. Visibility, transforms and
+    // material masks can change every frame without changing this relation.
+    var first=new Dictionary<ulong,Mesh>();
+    foreach(var m in objects) {
+      Mesh match;
+      m.duplicate=-1;
+      if(!first.TryGetValue(m.shape,out match))first.Add(m.shape,m);
+      else if(SameShape(m,match))m.duplicate=match.duplicate=match.index;
     }
   }
   ShaderResourceView Color(byte r,byte g,byte b) {
@@ -634,6 +666,17 @@ sealed class NativeHost : IDisposable {
       Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"AC SDK","Shaders");
     fullscreen=Vertex("FullVS");
     shadowVS=Vertex("ShadowVS"); selectVS=Vertex("SelectVS");
+    instancedShadowVS=Vertex("InstancedShadowVS");
+    instances=Constant(instanceData.Length*sizeof(float));
+    var corners=new float[24];
+    for(int i=0;i<8;++i) { corners[3*i]=i&1; corners[3*i+1]=(i>>1)&1; corners[3*i+2]=(i>>2)&1; }
+    var cubeBytes=new byte[corners.Length*4];
+    System.Buffer.BlockCopy(corners,0,cubeBytes,0,cubeBytes.Length);
+    boxVB=Data(cubeBytes,BindFlags.VertexBuffer);
+    var faces=new ushort[]{0,1,3,0,3,2, 4,6,7,4,7,5, 0,4,5,0,5,1, 2,3,7,2,7,6, 0,2,6,0,6,4, 1,5,7,1,7,3};
+    var faceBytes=new byte[faces.Length*2];
+    System.Buffer.BlockCopy(faces,0,faceBytes,0,faceBytes.Length);
+    boxIB=Data(faceBytes,BindFlags.IndexBuffer);
     using(var code=Compile("ShadowVS","vs_5_0"))
       position=Keep(new InputLayout(device,code,new[]{new InputElement("POSITION",0,Format.R32G32B32_Float,0,0)}));
     using(var code=Compile("MaskedShadowVS","vs_5_0")) {
@@ -719,6 +762,7 @@ sealed class NativeHost : IDisposable {
   void Resize(int w,int h,int mode) {
     if(width==w && height==h && msaaMode==mode) return;
     msaaMode=mode;
+    queryValid=false;
     if(w<1 || h<1 || (long)w*h*4>output.Capacity) throw new InvalidDataException("Invalid frame dimensions");
     ctx.OutputMerger.SetTargets(new RenderTargetView[0]);
     ctx.PixelShader.SetShaderResource(null,0);
@@ -778,8 +822,10 @@ sealed class NativeHost : IDisposable {
 
   void Apply(Frame f) {
     if(f.update!=null || f.textures!=null) { refreshProbes=true; dirty=true; }
-    if(f.update!=null || f.textures!=null || f.drop!=null || f.hidden!=null || f.pose!=null || f.changes!=null)
+    if(f.update!=null || f.textures!=null || f.drop!=null || f.hidden!=null || f.pose!=null || f.changes!=null) {
       aoReset=true;
+      queryValid=false;
+    }
     if(f.update!=null) {
       if(f.update.meshes!=null) Geometry(f.update.meshes);
       // Reuse compiled shader pairs, geometry and textures on shader/slot edits.
@@ -844,11 +890,15 @@ sealed class NativeHost : IDisposable {
     }
     if(dirty) {
       lo=new Vector3(float.MaxValue); hi=new Vector3(float.MinValue);
-      foreach(var m in objects) if(!hidden.Contains(m.index)) {
+      foreach(var m in objects) {
+        var a=new Vector3(float.MaxValue);
+        var b=new Vector3(float.MinValue);
         foreach(var p in m.box.GetCorners()) {
           var v=Vector3.TransformCoordinate(p,m.transform);
-          lo=Vector3.Minimize(lo,v); hi=Vector3.Maximize(hi,v);
+          a=Vector3.Minimize(a,v); b=Vector3.Maximize(b,v);
         }
+        m.bounds=new BoundingBox(a,b);
+        if(!hidden.Contains(m.index)) { lo=Vector3.Minimize(lo,a); hi=Vector3.Maximize(hi,b); }
       }
       if(lo.X>hi.X) { lo=new Vector3(-1); hi=new Vector3(1); }
     }
@@ -941,7 +991,8 @@ sealed class NativeHost : IDisposable {
     Matrix view=Matrix.LookAtRH(eye,Point(f.target),up);
     float aspect=(float)width/height;
     float distance=(eye-mid).Length();
-    Matrix proj=Matrix.PerspectiveFovRH(f.fov,aspect,Math.Max(.0005f,radius*.0008f),distance+radius*6+5);
+    near=Math.Max(.0005f,radius*.0008f);
+    Matrix proj=Matrix.PerspectiveFovRH(f.fov,aspect,near,distance+radius*6+5);
     vp=view*proj;
     sun=Matrix.LookAtRH(mid+sunDir*radius*3,mid,Vector3.UnitY)
          * Matrix.OrthoRH(radius*2.35f,radius*2.35f,radius*.1f,radius*6);
@@ -1260,10 +1311,11 @@ sealed class NativeHost : IDisposable {
       Upload(studio,settings);
       refreshProbes=false;
     }
-    if(!dirty && f.shadows==shadowEnabled)return;
+    if(!dirty && f.shadows==shadowEnabled && f.instancing==lastInstancing)return;
     for(int i=6;i<=8;++i)ctx.PixelShader.SetShaderResource(null,i);
     ctx.OutputMerger.SetTargets(shadowDepth,new RenderTargetView[0]);
     ctx.ClearDepthStencilView(shadowDepth,DepthStencilClearFlags.Depth,1,0);
+    shadowDraws=shadowInstances=instanceBatches=0;
     if(f.shadows) {
       Viewport(ShadowSize,ShadowSize);
       ctx.OutputMerger.DepthStencilState=null;
@@ -1272,11 +1324,20 @@ sealed class NativeHost : IDisposable {
       ctx.VertexShader.Set(shadowVS);
       ctx.PixelShader.Set(null);
       bool masked=false;
+      // Depth-only: the result is the per-texel minimum, independent of
+      // draw order. Unmasked casters with identical geometry are batched.
+      var groups=new Dictionary<int,List<Mesh>>();
       foreach(var m in objects) {
         if(!m.shadow || hidden.Contains(m.index))continue;
         var mat=scene.materials[m.mat];
         bool cut=mat.masked && mat.depth==0 && (mat.blend!=1 || mat.cutoutShader);
         if(!cut && mat.blend==1)continue;
+        if(!cut && f.instancing && m.duplicate>=0) {
+          List<Mesh> group;
+          if(!groups.TryGetValue(m.duplicate,out group))groups[m.duplicate]=group=new List<Mesh>();
+          group.Add(m);
+          continue;
+        }
         if(masked!=cut) {
           ctx.InputAssembler.InputLayout=cut?positionUV:position;
           ctx.VertexShader.Set(cut?maskedShadowVS:shadowVS);
@@ -1290,12 +1351,38 @@ sealed class NativeHost : IDisposable {
           ctx.PixelShader.SetShaderResource(Texture(mat,"txDiffuse"),15);
         }
         DrawMesh(m);
+        ++shadowDraws;
+      }
+      ctx.InputAssembler.InputLayout=position;
+      ctx.PixelShader.Set(null);
+      foreach(var group in groups.Values) {
+        if(group.Count==1) {
+          ctx.VertexShader.Set(shadowVS);
+          DrawMesh(group[0]);
+          ++shadowDraws;
+          continue;
+        }
+        // One vertex/index buffer, individual transforms by SV_InstanceID.
+        var first=group[0];
+        ctx.VertexShader.Set(instancedShadowVS);
+        ctx.VertexShader.SetConstantBuffer(instances,4);
+        ctx.InputAssembler.SetVertexBuffers(0,new VertexBufferBinding(first.vb,44,0));
+        ctx.InputAssembler.SetIndexBuffer(first.ib,Format.R16_UInt,0);
+        for(int start=0;start<group.Count;start+=InstanceBatch) {
+          int n=Math.Min(InstanceBatch,group.Count-start);
+          for(int i=0;i<n;++i) Write(instanceData,16*i,group[start+i].transform);
+          Upload(instances,instanceData);
+          ctx.DrawIndexedInstanced(first.indices,n,0,0,0);
+          ++shadowDraws; ++instanceBatches;
+        }
+        shadowInstances+=group.Count;
       }
       ctx.PixelShader.SetShaderResource(null,15);
     }
     ctx.OutputMerger.SetTargets(new RenderTargetView[0]);
     dirty=false;
     shadowEnabled=f.shadows;
+    lastInstancing=f.instancing;
   }
 
   bool UseMask(Material mat) {
@@ -1379,6 +1466,148 @@ sealed class NativeHost : IDisposable {
   }
 
   int pickTriangles;
+  static unsafe uint Bits(float x) { return *(uint*)&x; }
+  static ulong Shape(Vector3[] positions,ushort[] faces) {
+    ulong h=14695981039346656037UL;
+    foreach(var p in positions) {
+      h=(h^Bits(p.X))*1099511628211UL;
+      h=(h^Bits(p.Y))*1099511628211UL;
+      h=(h^Bits(p.Z))*1099511628211UL;
+    }
+    foreach(var i in faces) h=(h^i)*1099511628211UL;
+    return h^(ulong)positions.Length<<32^(ulong)faces.Length;
+  }
+  // Identical buffers as the shadow pass reads them: every position (the
+  // only vertex attribute ShadowVS takes) and every index, bit for bit.
+  static bool SameShape(Mesh a,Mesh b) {
+    if(a==b) return true;
+    if(a.shape!=b.shape || a.vertices!=b.vertices || a.indices!=b.indices ||
+       a.positions.Length!=b.positions.Length || a.faces.Length!=b.faces.Length) return false;
+    for(int i=0;i<a.faces.Length;++i) if(a.faces[i]!=b.faces[i]) return false;
+    for(int i=0;i<a.positions.Length;++i) {
+      Vector3 p=a.positions[i],q=b.positions[i];
+      if(Bits(p.X)!=Bits(q.X) ||
+         Bits(p.Y)!=Bits(q.Y) ||
+         Bits(p.Z)!=Bits(q.Z)) return false;
+    }
+    return true;
+  }
+
+  // Conservative frustum test of the transformed bounds. Planes from the
+  // row-vector view-projection: clip = p*vp, inside if -w<=x,y<=w, 0<=z<=w.
+  readonly Vector4[] planes=new Vector4[6];
+  void Frustum() {
+    var m=vp;
+    var c1=new Vector4(m.M11,m.M21,m.M31,m.M41);
+    var c2=new Vector4(m.M12,m.M22,m.M32,m.M42);
+    var c3=new Vector4(m.M13,m.M23,m.M33,m.M43);
+    var c4=new Vector4(m.M14,m.M24,m.M34,m.M44);
+    planes[0]=c4+c1; planes[1]=c4-c1; planes[2]=c4+c2; planes[3]=c4-c2; planes[4]=c3; planes[5]=c4-c3;
+    for(int i=0;i<6;++i) {
+      var p=planes[i];
+      float l=(float)Math.Sqrt(p.X*p.X+p.Y*p.Y+p.Z*p.Z);
+      planes[i]=l>0 ? p/l : p;
+    }
+  }
+  bool InFrustum(Mesh m) {
+    var b=m.bounds;
+    // A margin against rounding of the bounds and the projection.
+    float margin=1e-3f+1e-3f*(b.Maximum-b.Minimum).Length();
+    foreach(var p in planes) {
+      float x=p.X>=0?b.Maximum.X:b.Minimum.X, y=p.Y>=0?b.Maximum.Y:b.Minimum.Y, z=p.Z>=0?b.Maximum.Z:b.Minimum.Z;
+      if(p.X*x+p.Y*y+p.Z*z+p.W < -margin) return false;
+    }
+    return true;
+  }
+
+  // Occlusion culling. Only materials that test depth can be hidden by it.
+  bool Occludable(Mesh m) {
+    return scene.materials[m.mat].depth!=2;
+  }
+  // A box that reaches the near plane is clipped and could report zero
+  // samples while the mesh is visible: never test it, draw it.
+  bool Testable(Mesh m) {
+    var b=m.bounds;
+    var padding=(b.Maximum-b.Minimum)*1e-3f+new Vector3(1e-4f);
+    var a=b.Minimum-padding;
+    var c=b.Maximum+padding;
+    float w=(vp.M14>=0?a.X:c.X)*vp.M14+(vp.M24>=0?a.Y:c.Y)*vp.M24+
+            (vp.M34>=0?a.Z:c.Z)*vp.M34+vp.M44;
+    return w>=near*4;
+  }
+  void BoxState() {
+    Bind(studio,12);
+    ctx.OutputMerger.BlendState=noColor;
+    ctx.OutputMerger.DepthStencilState=readOnly;
+    ctx.Rasterizer.State=solid;
+    ctx.InputAssembler.InputLayout=position;
+    ctx.InputAssembler.SetVertexBuffers(0,new VertexBufferBinding(boxVB,12,0));
+    ctx.InputAssembler.SetIndexBuffer(boxIB,Format.R16_UInt,0);
+    ctx.VertexShader.Set(selectVS);
+    ctx.PixelShader.Set(null);
+  }
+  void DrawBox(Mesh m,Query q) {
+    var b=m.bounds;
+    var size=b.Maximum-b.Minimum;
+    var pad=size*1e-3f+new Vector3(1e-4f);
+    Write(objectData,0,Matrix.Scaling(size+2*pad)*Matrix.Translation(b.Minimum-pad));
+    Upload(world,objectData);
+    ctx.Begin(q);
+    ctx.DrawIndexed(36,0,0);
+    ctx.End(q);
+  }
+  // The host reads the colour buffer back between requests. Read box
+  // queries asynchronously on the next matching frame, never stall or
+  // reorder draws. Any new camera, pose or depth state draws all candidates.
+  bool ReuseVisibility(Frame f) {
+    if(!queryValid || queryCull!=f.cull || queryFrustum!=f.frustum ||
+       queryPaint!=f.paintIndex || f.preview!=null || f.lamps!=null)return false;
+    for(int r=0;r<4;++r)for(int c=0;c<4;++c)
+      if(queryVP[r,c]!=vp[r,c])return false;
+    return true;
+  }
+  bool IsOccluded(Mesh m) {
+    if(m.pending) {
+      if(!ctx.IsDataAvailable(m.query,AsynchronousFlags.DoNotFlush))return false;
+      m.occluded=ctx.GetData<long>(m.query,AsynchronousFlags.DoNotFlush)==0;
+      m.pending=false;
+    }
+    return m.occluded;
+  }
+  void IssueHints(Frame f,List<Mesh> visible) {
+    queryVP=vp; queryCull=f.cull; queryFrustum=f.frustum; queryPaint=f.paintIndex;
+    queryValid=true;
+    BoxState();
+    foreach(var m in visible) {
+      m.occluded=m.pending=false;
+      if(!Occludable(m) || !Testable(m))continue;
+      if(m.query==null)m.query=new Query(device,new QueryDescription(QueryType.Occlusion,QueryFlags.None));
+      DrawBox(m,m.query);
+      ++occlusionTested;
+      m.pending=true;
+    }
+  }
+
+  void Opaque(Mesh m,Frame f,List<Mesh> transparent) {
+    Material mat=scene.materials[m.mat];
+    bool preview=mat.source==f.paintIndex;
+    float[] layer=preview?f.preview:mat.finish;
+    if(!f.wire && layer!=null && layer.Length==16 && mat.locked.Length==0 &&
+        (preview || (!m.transparent && mat.blend==0 && mat.depth==0 && !mat.masked))) {
+      StudioSurface(m,mat,layer);
+      return;
+    }
+    bool cutout=UseMask(mat) && (mat.cutoutShader || mat.blend!=1);
+    if(!cutout && (m.transparent || mat.blend==1)) transparent.Add(m);
+    else {
+      Surface(m,f);
+      if(!f.wire && settings[107]>0 && mat.depth==0 && !cutout) {
+        ctx.Rasterizer.State=f.cull?lightFront:lightSolid;
+        StudioSurface(m,mat,null);
+        ctx.Rasterizer.State=f.cull?front:solid;
+      }
+    }
+  }
   float[] Pick(Frame f,out int hit) {
     pickTriangles=0;
     hit=-1;
@@ -1428,26 +1657,24 @@ sealed class NativeHost : IDisposable {
     ctx.OutputMerger.SetTargets(depth,hdrTarget);
     ctx.Rasterizer.State=f.cull?(f.wire?frontWire:front):(f.wire?wire:solid);
     var transparent=new List<Mesh>();
+    bool check=f.occlusionCull && !f.wire && f.preview==null;
+    bool reuse=check && ReuseVisibility(f);
+    if(!check)queryValid=false;
+    var shown=check && !reuse ? new List<Mesh>() : null;
+    drawn=frustumCulled=occlusionTested=occlusionCulled=0;
+    if(f.frustum)Frustum();
     foreach(var m in objects) {
       if(hidden.Contains(m.index))continue;
-      Material mat=scene.materials[m.mat];
-      bool preview=mat.source==f.paintIndex;
-      float[] layer=preview?f.preview:mat.finish;
-      if(!f.wire && layer!=null && layer.Length==16 && mat.locked.Length==0 &&
-          (preview || (!m.transparent && mat.blend==0 && mat.depth==0 && !mat.masked))) {
-        StudioSurface(m,mat,layer);
-        continue;
-      }
-      bool cutout=UseMask(mat) && (mat.cutoutShader || mat.blend!=1);
-      if(!cutout && (m.transparent || mat.blend==1)) transparent.Add(m);
-      else {
-        Surface(m,f);
-        if(!f.wire && settings[107]>0 && mat.depth==0 && !cutout) {
-          ctx.Rasterizer.State=f.cull?lightFront:lightSolid;
-          StudioSurface(m,mat,null);
-          ctx.Rasterizer.State=f.cull?front:solid;
-        }
-      }
+      // Shadow maps keep every caster; only the camera pass is culled.
+      if(f.frustum && !InFrustum(m)) { ++frustumCulled; continue; }
+      if(reuse && IsOccluded(m)) { ++occlusionCulled; continue; }
+      Opaque(m,f,transparent);
+      ++drawn;
+      if(shown!=null)shown.Add(m);
+    }
+    if(shown!=null) {
+      IssueHints(f,shown);
+      ctx.Rasterizer.State=f.cull?front:solid;
     }
     bool screenShadows=f.shadows && !f.wire && (f.ssao>0 || f.contact>0);
     ReleaseUnusedAO(f,screenShadows);
@@ -1490,6 +1717,7 @@ sealed class NativeHost : IDisposable {
       csp=active.Count(k=>programs[k].csp),skipped=scene.skipped,adjustments=scene.adjustments,
       failedTextures=badTextures,ignored=scene.ignored,msaa,
       aoFrames=historyValid?Math.Min(temporalFrame,HistoryFrames):0,aoBytes=AOBytes(),
+      stats=new {drawn,frustumCulled,occlusionTested,occlusionCulled,shadowDraws,shadowInstances,instanceBatches},
       cspMaterials=scene.materials.Where(m=>m.locked.Length>0).Select(m=>m.source).Distinct().ToArray()};
   }
   unsafe void Copy(int page) {
@@ -1512,6 +1740,7 @@ sealed class NativeHost : IDisposable {
   }
   public void Dispose() {
     ctx.ClearState();
+    foreach(var mesh in objects)if(mesh.query!=null)mesh.query.Dispose();
     if(panorama!=null)panorama.Dispose();
     ClearFiltered();
     Release(targets);

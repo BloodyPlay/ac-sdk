@@ -165,6 +165,7 @@ def test_half_resolution_ao(model, tmp_path):
       return (base-draw(dict(req,**kw),-1)[1][:,:,:3]).mean(axis=2)
     full, half = shade(ssao=1), shade(ssao=1,halfAO=True)
     region = (slice(126,142), slice(100,157))
+    assert not np.array_equal(half, full)
     assert .6 < half[region].mean()/full[region].mean() < 1.4
     # Depth/normal-aware upsampling: nothing bleeds past the panel edges
     # or onto the trim face away from its edges.
@@ -176,6 +177,9 @@ def test_half_resolution_ao(model, tmp_path):
     np.testing.assert_array_equal(shade(ssao=1,halfAO=False), full)
     _, tiny = draw(dict(req,ssao=1,contact=1,halfAO=True,width=1,height=1),-1)
     assert tiny.shape == (1,1,4) and tiny[0,0,3] == 255
+    # Odd and tiny sizes allocate their own half targets.
+    draw(dict(req,ssao=1,contact=1,halfAO=True,width=101,height=77), -1)
+    np.testing.assert_array_equal(shade(ssao=1,halfAO=True), half)
 
 
 # 12. Temporal accumulation ------------------------------------------------
@@ -245,3 +249,137 @@ def test_temporal_ao_reduces_noise(model, tmp_path):
       lap = image[1:-1,1:-1]*4-image[:-2,1:-1]-image[2:,1:-1]-image[1:-1,:-2]-image[1:-1,2:]
       return np.abs(lap).mean()
     assert roughness(accumulated) < roughness(single)
+
+
+# 15-17. Culling and instancing --------------------------------------------
+
+def _node(model, mesh, offset):
+  matrix = np.eye(4)
+  matrix[3,:3] = offset  # row-vector KN5 matrices: translation in row 3
+  node = kn5.Node(kn5.NODE, f'N{len(model.root.children)}', children=[mesh], matrix=matrix)
+  model.root.children.append(node)
+  return node
+
+
+def _stage(model):
+  """A caster high above the studio floor, toward the sun. A small patch at
+  floor level, away from the view, sets the floor height. The studio floor
+  samples the same shadow map as the car (BackdropPS)."""
+  _quad(model.root.children[0], [[-1.2,0,-1],[-1,0,-1],[-1,0,-1.2],[-1.2,0,-1.2]], [0,1,0])
+  _texture(model, 160)
+  caster = _add(model, 'Caster', [[-.2,0,.2],[.2,0,.2],[.2,0,-.2],[-.2,0,-.2]], [0,1,0])
+  caster.cast_shadows = True
+  model.root.children.pop()
+  _node(model, caster, [.57,1.5,.42])
+  return caster
+
+
+@d3d11
+def test_frustum_culling_keeps_offscreen_shadows(model, tmp_path):
+  _stage(model)
+  behind = _add(model, 'Behind', [[-.3,0,.3],[.3,0,.3],[.3,0,-.3],[-.3,0,-.3]], [0,1,0])
+  model.root.children.pop()
+  _node(model, behind, [0,.5,4])
+  visible = _add(model, 'Visible', [[-.1,0,.1],[.1,0,.1],[.1,0,-.1],[-.1,0,-.1]], [0,1,0])
+  model.root.children.pop()
+  _node(model, visible, [.25,.05,.1])
+  req = dict(width=200,height=160,selected=-1,eye=[0,1.2,1.2],target=[0,0,0],fov=.5,
+             exposure=1,shadows=True,ground=True,cull=False)
+  with _renderer(model, tmp_path) as draw:
+    data, culled = draw(req, -1)
+    stats = data['stats']
+    # The floor patch, the caster above the camera and the part behind it
+    # are skipped...
+    assert stats['frustumCulled'] == 3 and stats['drawn'] == 1
+    data, every = draw(dict(req, frustum=False), -1)
+    assert data['stats']['frustumCulled'] == 0 and data['stats']['drawn'] == 4
+    # ...but the image is the same, including the off-screen caster's shadow.
+    np.testing.assert_array_equal(culled, every)
+    data, unshadowed = draw(dict(req, hidden=[1]), -1)
+    assert data['stats']['frustumCulled'] == 2
+    assert np.abs(unshadowed[:,:,:3].astype(int)-culled[:,:,:3]).max() > 20
+    # Close-up: the near plane cuts through a part's box. Still drawn.
+    close = dict(req, eye=[.25,.06,.35], target=[.25,.05,-1], hidden=[])
+    data, image = draw(close, -1)
+    assert data['stats']['drawn'] >= 1
+    np.testing.assert_array_equal(image, draw(dict(close, frustum=False), -1)[1])
+
+
+@d3d11
+def test_occlusion_culling_never_hides_visible_parts(model, tmp_path):
+  # A box-shaped part hidden behind a wall. Culled after one frame; when
+  # the camera or an animation reveals it, it is drawn in that same frame.
+  _quad(model.root.children[0], [[-.6,0,0],[.6,0,0],[.6,.8,0],[-.6,.8,0]], [0,0,1])
+  _texture(model, 120)
+  part = _add(model, 'Part', [[-.2,.2,-.5],[.2,.2,-.5],[.2,.5,-.5],[-.2,.5,-.5]], [0,0,1])
+  req = dict(width=200,height=160,selected=-1,eye=[0,.4,2],target=[0,.4,0],fov=.6,
+             exposure=1,shadows=False,cull=False,occlusionCull=True)
+  with _renderer(model, tmp_path) as draw:
+    frames = []
+    def same(**kw):
+      data, image = draw(dict(req, **kw), -1)
+      frames.append((kw,image))
+      return data['stats']
+    first = same()
+    assert first['occlusionTested'] == 2 and first['drawn'] == 2
+    # The next matching frame consumes the results without new GPU queries.
+    second = same()
+    assert second['occlusionTested'] == 0 and second['occlusionCulled'] == 1
+    assert second['drawn'] == 1
+    assert same()['occlusionCulled'] == 1
+    # Moving the camera discards all previous answers before the first draw.
+    side = same(eye=[1.6,.4,-1.2])
+    assert side['occlusionTested'] == 2 and side['occlusionCulled'] == 0 and side['drawn'] == 2
+    same()
+    assert same()['occlusionCulled'] == 1
+    assert same(hidden=[0])['drawn'] == 1
+    assert same(hidden=[])['drawn'] == 2
+    assert same()['occlusionCulled'] == 1
+    # An animation moves the part out from behind the wall.
+    pose = {1: [1,0,0,0, 0,1,0,0, 0,0,1,0, .85,0,0,1]}
+    moved = same(pose=pose)
+    assert moved['occlusionCulled'] == 0 and moved['drawn'] == 2
+    # The camera inside a part's box (near plane): never tested, drawn.
+    inside = same(pose={}, eye=[0,.35,-.5], target=[0,.35,-2])
+    assert inside['occlusionCulled'] == 0
+    # Replay the identical sequence without culling as a pixel reference.
+    for kw,image in frames:
+      data, ref = draw(dict(req,occlusionCull=False,**kw), -1)
+      assert data['stats']['occlusionTested'] == 0
+      np.testing.assert_array_equal(image, ref)
+
+
+@d3d11
+def test_shadow_instancing_identical_geometry(model, tmp_path):
+  # 70 copies of one caster (two batches of 64 + 6) at their own places,
+  # a copy differing in one coordinate bit, and the floor. Shadow map and
+  # image must match individual draws exactly.
+  caster = _stage(model)
+  model.root.children.pop()
+  rng = np.random.default_rng(3)
+  for i in range(70):
+    mesh = copy.deepcopy(caster)
+    mesh.name = f'Bolt{i}'
+    _node(model, mesh, [rng.uniform(-1.2,1.6), rng.uniform(.6,1.4), rng.uniform(-1.2,1.2)])
+  odd = copy.deepcopy(caster)
+  odd.name = 'Odd'
+  odd.vertices = odd.vertices.copy()
+  odd.vertices['pos'][0,0] = np.nextafter(np.float32(odd.vertices['pos'][0,0]), np.float32(1))
+  _node(model, odd, [0,1,0])
+  req = dict(width=240,height=200,selected=-1,eye=[0,3.5,3],target=[0,0,0],fov=.9,
+             exposure=1,shadows=True,ground=True,cull=False)
+  with _renderer(model, tmp_path) as draw:
+    data, batched = draw(req, -1)
+    stats = data['stats']
+    assert stats['shadowInstances'] == 70 and stats['instanceBatches'] == 2
+    # Two batches and the odd copy (the floor patch does not cast).
+    assert stats['shadowDraws'] == 3
+    data, single = draw(dict(req, instancing=False), -1)
+    assert data['stats']['shadowInstances'] == 0 and data['stats']['shadowDraws'] == 71
+    np.testing.assert_array_equal(batched, single)
+    # Individual transforms: moving one copy moves only its shadow.
+    pose = {5: [1,0,0,0, 0,1,0,0, 0,0,1,0, .4,0,0,1]}
+    _, moved = draw(dict(req, pose=pose), -1)
+    _, moved_single = draw(dict(req, pose=pose, instancing=False), -1)
+    np.testing.assert_array_equal(moved, moved_single)
+    assert not np.array_equal(moved, batched)
