@@ -153,6 +153,39 @@ def test_writes_through_symlink(model, tmp_path):
   assert real.read_bytes() == kn5.write(model)
 
 
+def test_read_path_streams_large_textures(tmp_path, model):
+  import tracemalloc
+  path = tmp_path / 'large.kn5'
+  model.textures[0].data = b'x' * (4 << 20)
+  kn5.write(model, path)
+  started = not tracemalloc.is_tracing()
+  if started:
+    tracemalloc.start()
+  try:
+    memory = tracemalloc.get_traced_memory()[0]
+    restored = kn5.read(path)
+    if started:
+      # No second full-size copy while constructing Texture objects.
+      assert tracemalloc.get_traced_memory()[1] - memory < 6 << 20
+  finally:
+    if started:
+      tracemalloc.stop()
+  assert kn5.write(restored) == path.read_bytes()
+  path.unlink()  # No lingering Windows file handles.
+  restored.root.children[0].vertices['pos'] += 1
+  assert isinstance(restored.textures[0].data, bytes)
+
+
+def test_stream_rewinds_after_empty_slots(tmp_path, model):
+  model.empty_texture_slots = (0,)
+  path = tmp_path / 'slots.kn5'
+  kn5.write(model, path)
+  assert kn5.write(kn5.read(path)) == path.read_bytes()
+  path.write_bytes(path.read_bytes()[:-2])
+  with pytest.raises(kn5.KN5Error):
+    kn5.read(path)
+
+
 # Background validation ------------------------------------------------------
 
 @pytest.fixture

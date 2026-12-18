@@ -210,7 +210,11 @@ class KN5:
 class _In:
   def __init__(self, data):
     self.b = memoryview(data)
+    self.size = len(self.b)
     self.p = 0
+
+  def seek(self, pos):
+    self.p = pos
 
   def take(self, n):
     if n < 0 or self.p + n > len(self.b):
@@ -243,13 +247,34 @@ class _In:
     return np.frombuffer(self.take(64), '<f4').reshape(4, 4).copy()
 
 
+class _StreamIn(_In):
+  """Read large texture blobs directly into their final bytes objects."""
+  def __init__(self, fp):
+    self.fp = fp
+    self.size = os.fstat(fp.fileno()).st_size
+    self.p = 0
+
+  def take(self, n):
+    if n < 0 or self.p + n > self.size:
+      raise KN5Error('Unexpected end of file (damaged or encrypted model?)')
+    out = self.fp.read(n)
+    if len(out) != n:
+      raise KN5Error('Unexpected end of file (damaged or encrypted model?)')
+    self.p += n
+    return out
+
+  def seek(self, pos):
+    self.p = self.fp.seek(pos)
+
+
 def read(path_or_bytes) -> KN5:
   if isinstance(path_or_bytes, (bytes, bytearray, memoryview)):
-    data = bytes(path_or_bytes)
-  else:
-    with open(path_or_bytes, 'rb') as fp:
-      data = fp.read()
-  r = _In(data)
+    return _parse(_In(bytes(path_or_bytes)))
+  with open(path_or_bytes, 'rb', buffering=128 << 10) as fp:
+    return _parse(_StreamIn(fp))
+
+
+def _parse(r):
   if bytes(r.take(6)) != MAGIC:
     raise KN5Error('Not a KN5 model.')
   # A zero can be a full inactive texture or a four-byte empty slot.
@@ -260,8 +285,9 @@ def read(path_or_bytes) -> KN5:
   except KN5Error:
     if not zero_slots:
       raise
-    r.p = len(MAGIC)
-    return _read_body(r, [], short=True)
+  # Drop the failed parse traceback (and its texture blobs) before retrying.
+  r.seek(len(MAGIC))
+  return _read_body(r, [], short=True)
 
 
 def _read_body(r, zero_slots, short):
@@ -294,7 +320,7 @@ def _read_body(r, zero_slots, short):
     k.materials.append(m)
   k.root = _read_node(r)
   if short:
-    if r.p != len(r.b):
+    if r.p != r.size:
       raise KN5Error('Unexpected trailing data after model with empty texture slots')
     k.empty_texture_slots = tuple(zero_slots)
   return k
